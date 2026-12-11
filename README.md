@@ -82,6 +82,17 @@ Al elegir un local con carta se abre su catálogo: ventana flotante centrada en 
 - **Llamar y WhatsApp** como botones en todo el sistema.
 - **Foto de perfil:** obligatoria para postular como repartidor; se ve en ofertas, pedido y chat.
 
+### Pagos combinados, reemplazo de repartidor y recojo en local
+- **Saldo + otro medio**: el cliente puede usar parte (o todo) de su billetera y pagar la diferencia por Yape, Plin, Lemon o efectivo. El saldo se retiene al aprobar la tarifa; lo que falta solo se marca pagado cuando el repartidor lo confirma. Estados de pago: pendiente, parcial, cubierto, verificación, completado, reembolso pendiente, reembolsado, anulado.
+- **Tarifa**: el cliente aprueba o rechaza cada propuesta; el local ve la tarifa aprobada y quién recoge.
+- **Reemplazo**: un repartidor (o administración) libera el servicio antes de salir del local y el pedido pasa a «Buscando reemplazo» con la misma tarifa; el primero que lo toma, gana. Si el cliente ya pagó al repartidor, se devuelve primero.
+- **Recojo en local** (locales con panel): el cliente paga los productos al local, no hay envío ni repartidor; flujo esperando_local → preparando → listo_recojo → entregado. Solo se cancela antes de que el local acepte.
+- **Seguimiento**: pantalla en 4 pasos con mapa, repartidor, local, dirección y «Ver orden». El GPS del repartidor se comparte durante la entrega.
+- Las operaciones críticas usan transacciones de Firestore; no hay reservas ni cobros duplicados.
+
+### Despliegue de reglas
+Publica primero `firestore.rules` (Firebase Console → Firestore → Reglas) y después la web. Las reglas son compatibles con la versión anterior. Conserva las reglas viejas por si necesitas volver atrás. Aún no se probaron en el emulador.
+
 ### Market por especialidades y calificaciones
 
 - Cada local tiene hasta 4 especialidades (pollo a la brasa, broaster, chifa, pizzas…) que el admin elige.

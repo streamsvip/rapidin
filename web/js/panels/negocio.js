@@ -9,7 +9,7 @@
 import * as api from "../core/api.js";
 import { isOpen, statusLabel, hoursLabel, ESPECIALIDADES } from "../core/store.js";
 import { $, esc, sol, fmtPhone, normPhone, run, modal, closeModal, confirmModal, num, chip, ago, empty, avatar, firstName, telLink, waLink, imageField, bindImageFields, shrinkImage, IMG, payLogo, toast } from "../ui.js";
-import { itemsList, storeLogo, productThumb, coverStyle, timeline, espPicker, bindEspPicker } from "./common.js";
+import { refundList, itemsList, storeLogo, productThumb, coverStyle, timeline, espPicker, bindEspPicker } from "./common.js";
 import { openBusinessForm } from "../business.js";
 
 const DIAS = [[1, "L", "lunes"], [2, "M", "martes"], [3, "M", "miércoles"], [4, "J", "jueves"], [5, "V", "viernes"], [6, "S", "sábado"], [0, "D", "domingo"]];
@@ -52,7 +52,7 @@ const pedidos = {
   actions: {
     accept(b, ctx) {
       const o = ctx.db.orders[b.dataset.id]; if (!o) return;
-      confirmModal("Confirmar pago y aceptar", `Confirma que recibiste ${sol(o.pagoLocal.monto)} por ${o.pagoLocal.metodo} de ${o.clienteNombre || "el cliente"}. Al aceptar, el pedido ya no se puede cancelar y buscamos repartidor.`, "Sí, recibí el pago", () => run(() => api.storeAcceptOrder(ctx.uid, o.id), "Pedido aceptado. Ya buscamos repartidor."));
+      confirmModal("Confirmar pago y aceptar", `Confirma que recibiste ${sol(o.pagoLocal.monto)} por ${o.pagoLocal.metodo} de ${o.clienteNombre || "el cliente"}. Al aceptar, el pedido ya no se puede cancelar y ${o.recojo ? "lo empiezas a preparar: el cliente vendrá a recogerlo" : "buscamos repartidor"}.`, "Sí, recibí el pago", () => run(() => api.storeAcceptOrder(ctx.uid, o.id), o.recojo ? "Pedido aceptado. Prepáralo y avisa cuando esté listo." : "Pedido aceptado. Ya buscamos repartidor."));
     },
     reject(b, ctx) {
       const o = ctx.db.orders[b.dataset.id]; if (!o) return;
@@ -68,7 +68,10 @@ const pedidos = {
           rj: f => { if (run(() => api.storeRejectOrder(ctx.uid, o.id, f.t.value), "Pedido rechazado. Avisamos al cliente.")) closeModal(); },
         });
     },
+    pickup(b, ctx) { confirmModal("Entregar al cliente", "Márcalo cuando el cliente ya se llevó su pedido.", "Ya lo recogió", () => run(() => api.storeDeliverPickup(ctx.uid, b.dataset.id), "Pedido entregado al cliente.")); },
     ready(b, ctx) { run(() => api.storeMarkReady(ctx.uid, b.dataset.id), "Avisamos que el pedido está listo."); },
+    ping(b, ctx) { run(() => api.storeRequestCourier(ctx.uid, b.dataset.id), "Volvimos a avisar a los repartidores disponibles."); },
+    refund(b, ctx) { confirmModal("Confirmar devolución", "Márcalo solo si ya le devolviste el dinero al cliente (o si nunca te llegó).", "Resuelto", () => run(() => api.confirmRefund(ctx.uid, b.dataset.order, b.dataset.id), "Devolución registrada.")); },
   },
 };
 function pedidosHtml(ctx) {
@@ -85,6 +88,7 @@ function pedidosHtml(ctx) {
       <div class="kpi"><small>Por confirmar</small><b>${nuevos.length}</b><span class="muted">Revisa el pago y acepta</span></div>
       <div class="kpi"><small>Ventas de hoy</small><b>${sol(hoy.reduce((s, o) => s + (o.subtotal || 0), 0))}</b><span class="muted">${hoy.length} pedido${hoy.length === 1 ? "" : "s"}</span></div>
     </div>
+    ${list.map(o => refundList(o, { filter: r => r.de === "local" && r.estado !== "devuelto", label: "Ya está resuelto" })).join("")}
     <section class="card" style="margin-top:18px">
       <div class="card-head"><h2 class="card-t">Nuevos · confirma el pago</h2>${nuevos.length ? `<span class="chip warn">${nuevos.length}</span>` : ""}</div>
       ${nuevos.length ? `<div class="so-list">${nuevos.map(o => newOrderCard(ctx, e, o)).join("")}</div>` : `<p class="muted">Sin pedidos nuevos. Te avisaremos con una notificación.</p>`}
@@ -97,7 +101,7 @@ function pedidosHtml(ctx) {
 function newOrderCard(ctx, e, o) {
   const acc = api.storeAccounts(e).find(c => c.tipo === o.pagoLocal.metodo);
   return `<article class="so-card new">
-    <div class="so-head"><div><b>${esc(o.codigo)}</b><small>${ago(o.creado)} · ${esc(o.clienteNombre || "Cliente")}</small></div><b class="so-amt">${sol(o.pagoLocal.monto)}</b></div>
+    <div class="so-head"><div><b>${esc(o.codigo)}</b><small>${ago(o.creado)} · ${esc(o.clienteNombre || "Cliente")}${o.recojo ? " · <b>Recoge en el local</b>" : ""}</small></div><b class="so-amt">${sol(o.pagoLocal.monto)}</b></div>
     ${itemsList(o)}
     <div class="so-pay">${payLogo(o.pagoLocal.metodo)}<div><b>El cliente dice que pagó por ${esc(o.pagoLocal.metodo)}</b><small>Revisa en tu ${esc(o.pagoLocal.metodo)}${acc ? ` (${fmtPhone(acc.numero)})` : ""} un pago de ${sol(o.pagoLocal.monto)} a nombre de ${esc(o.clienteNombre || "el cliente")}.</small></div></div>
     <div class="row-btns end"><button class="btn small ghost-dark" type="button" data-act="reject" data-id="${o.id}">Rechazar</button><button class="btn small teal" type="button" data-act="accept" data-id="${o.id}">Confirmar pago y aceptar</button></div>
@@ -106,12 +110,24 @@ function newOrderCard(ctx, e, o) {
 function liveOrderCard(ctx, o) {
   const db = ctx.db, cu = o.courierId ? db.users[o.courierId] : null, c = o.courierId ? db.couriers[o.courierId] : null;
   const tel = c?.telefono || cu?.telefono;
-  const rider = !o.courierId ? `<span class="muted">Buscando repartidor…</span>`
+  const of = o.courierId ? o.offers[o.ofertaAceptadaId] : null;
+  const propuestas = Object.values(o.offers).filter(x => x.estado === "activa");
+  const buscando = api.SEARCHING_STATES.includes(o.estado);
+  const rider = !o.courierId ? `<span class="muted">${o.estado === "buscando_reemplazo" ? `Buscando reemplazo · envío ${sol(o.reemplazo?.tarifa)}` : "Buscando repartidor…"}</span>`
     : `<span class="so-rider">${avatar(o.courierId, cu?.nombre || "Repartidor", "sm")}<span><b>${esc(firstName(cu?.nombre || "Repartidor"))}</b><small>${o.estado === "en_establecimiento" ? "Está en tu local" : api.ESTADOS.indexOf(o.estado) < api.ESTADOS.indexOf("en_establecimiento") ? "Va camino a tu local" : "Ya recogió el pedido"}</small></span>${tel ? telLink(tel) : ""}</span>`;
   const before = api.ESTADOS.indexOf(o.estado) < api.ESTADOS.indexOf("pedido_recogido");
+  if (o.recojo) return `<article class="so-card">
+    <div class="so-head"><div><b>${esc(o.codigo)}</b><small>Aceptado ${ago(o.localAceptado)} · ${esc(o.clienteNombre || "Cliente")} · <b>Recoge en el local</b></small></div>${chip(o.estado)}</div>
+    ${itemsList(o, { compact: true })}
+    <div class="so-foot"><span class="muted">${o.estado === "preparando" ? "El cliente espera tu aviso" : "Esperando que el cliente llegue"}</span>
+      ${o.estado === "preparando" ? `<button class="btn small" type="button" data-act="ready" data-id="${o.id}">Pedido listo</button>` : `<button class="btn small teal" type="button" data-act="pickup" data-id="${o.id}">Entregado al cliente</button>`}</div>
+  </article>`;
   return `<article class="so-card">
     <div class="so-head"><div><b>${esc(o.codigo)}</b><small>Aceptado ${ago(o.localAceptado)} · ${esc(o.clienteNombre || "Cliente")}</small></div>${chip(o.estado)}</div>
     ${itemsList(o, { compact: true })}
+    <p class="so-status"><b>${esc(api.REPARTO_LABEL[api.estadoReparto(o)])}</b>${of ? ` · Envío ${sol(of.tarifa)}` : ""}</p>
+    ${propuestas.length ? `<ul class="rows so-offers">${propuestas.map(x => `<li><div><b>${esc(firstName(db.users[x.courierId]?.nombre || "Repartidor"))}</b><small>${x.tiempo} min · esperando al cliente</small></div><b>${sol(x.tarifa)}</b></li>`).join("")}</ul>` : ""}
+    ${buscando ? `<button class="link" type="button" data-act="ping" data-id="${o.id}">Volver a avisar a repartidores</button>` : ""}
     <div class="so-foot">${rider}
       ${before ? (o.listoLocal ? `<span class="chip ok">Listo para recoger</span>` : `<button class="btn small" type="button" data-act="ready" data-id="${o.id}">Pedido listo</button>`) : ""}</div>
   </article>`;

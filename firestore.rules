@@ -1,0 +1,258 @@
+rules_version = '2';
+// =========================================================
+// RAPIDIN · Reglas de seguridad de Firestore (fase 1: plan Spark)
+// Publicar: Firebase Console → Firestore Database → Reglas → pegar → Publicar.
+// Los saldos NO se guardan: la web los calcula con recargas confirmadas
+// por el admin y pedidos. En la fase 2 (Blaze) la lógica de dinero pasa
+// a Cloud Functions y estas reglas se endurecen todavía más.
+// =========================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signed() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function path(c, id) { return /databases/$(database)/documents/$(c)/$(id); }
+    function isAdmin() { return signed() && exists(path('admins', me())); }
+    function myUser() { return get(path('users', me())).data; }
+    function active() { return signed() && exists(path('users', me())) && myUser().estado == 'activo'; }
+    function isCourier() { return active() && myUser().roles.repartidor == 'aprobado'; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function onlyKeys(k) { return changed().hasOnly(k); }
+    function openStates() { return ['buscando_repartidor', 'ofertas_recibidas']; }
+    // Solo se cambia de repartidor antes de que el pedido salga del local
+    function reassignable() { return ['oferta_aceptada', 'repartidor_asignado', 'camino_a_recogida', 'en_establecimiento']; }
+    // El cliente todavía no le entregó dinero al repartidor por fuera de la billetera
+    function nothingPaid(o) {
+      return o.pago == 'Saldo RAPIDIN'
+        || (!(o.estadoPago in ['marcado', 'en_revision'])
+            && o.get('cobrado', 0) == 0
+            && (o.estadoPago != 'confirmado' || o.precioTotal <= o.get('saldoPagado', 0)));
+    }
+    // El repartidor deja el servicio: la tarifa aprobada se conserva intacta
+    function releasesOrder() {
+      return resource.data.courierId == me()
+        && resource.data.estado in reassignable()
+        && nothingPaid(resource.data)
+        && request.resource.data.estado == 'buscando_reemplazo'
+        && request.resource.data.courierId == null
+        && request.resource.data.ofertaAceptadaId == null
+        && onlyKeys(['estado', 'courierId', 'ofertaAceptadaId', 'offers', 'reemplazo', 'asignaciones', 'tracking', 'contactoCliente',
+                     'pagoMarcado', 'alertaSinReemplazo', 'estadoPago', 'cambios', 'events', 'actualizado',
+                     'retencion', 'saldoPagado', 'saldoReembolsado', 'pagos'])
+        && request.resource.data.offers.diff(resource.data.offers).affectedKeys().hasOnly([resource.data.ofertaAceptadaId])
+        && request.resource.data.reemplazo.total == resource.data.precioTotal
+        && request.resource.data.reemplazo.tarifa == resource.data.offers[resource.data.ofertaAceptadaId].tarifa
+        && me() in request.resource.data.reemplazo.excluidos
+        && (resource.data.get('reemplazo', null) == null
+            || request.resource.data.reemplazo.excluidos.hasAll(resource.data.reemplazo.excluidos));
+    }
+    // Otro repartidor toma el reemplazo. Gana el primero: después courierId ya no es null.
+    function takesReplacement() {
+      return resource.data.estado == 'buscando_reemplazo'
+        && resource.data.courierId == null
+        && resource.data.clienteId != me()
+        && !(me() in resource.data.reemplazo.excluidos)
+        && request.resource.data.courierId == me()
+        && request.resource.data.estado == 'repartidor_asignado'
+        && onlyKeys(['courierId', 'ofertaAceptadaId', 'offers', 'estado', 'events', 'actualizado', 'asignaciones', 'tracking',
+                     'recogida', 'chatDesde', 'retencion', 'saldoPagado', 'pagos', 'estadoPago'])
+        && request.resource.data.offers.diff(resource.data.offers).affectedKeys().hasOnly([request.resource.data.ofertaAceptadaId])
+        && !(request.resource.data.ofertaAceptadaId in resource.data.offers)
+        && request.resource.data.offers[request.resource.data.ofertaAceptadaId].courierId == me()
+        && request.resource.data.offers[request.resource.data.ofertaAceptadaId].tarifa == resource.data.reemplazo.tarifa
+        && request.resource.data.offers[request.resource.data.ofertaAceptadaId].total == resource.data.reemplazo.total
+        && request.resource.data.offers[request.resource.data.ofertaAceptadaId].comision == resource.data.comision;
+    }
+    // Dueño de un local aprobado (Panel de negocio)
+    function isStoreOwner(eid) { return eid != null && active() && myUser().roles.get('negocio', null) == 'aprobado' && myUser().get('negocioId', null) == eid; }
+    // Hasta cuándo cancela el cliente: local con panel → solo mientras el local no acepta;
+    // compra libre o local sin panel → hasta que el repartidor llega al local.
+    function cancelable(o) {
+      return o.get('gestionado', false) == true
+        ? o.estado == 'esperando_local'
+        : o.estado in ['buscando_repartidor', 'ofertas_recibidas', 'oferta_aceptada', 'repartidor_asignado', 'camino_a_recogida', 'buscando_reemplazo'];
+    }
+
+    // Configuración general (comisiones, zona, opciones)
+    match /meta/{doc} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Lista de administradores: se edita solo desde la consola de Firebase
+    // Administradores. Solo los UID de esta lista pueden crear su propio registro
+    // (la web lo hace sola al ingresar). Para agregar otro admin: añade su UID aquí y en config.js.
+    match /admins/{id} {
+      allow read: if signed() && (me() == id || isAdmin());
+      allow create: if signed() && me() == id
+        && id in ['b4kKYUJfmyOYspeA0X11DzOpqID2']
+        && request.resource.data.keys().hasOnly(['nombre', 'creado']);
+      allow update, delete: if false;
+    }
+
+    // Datos privados de cada usuario
+    match /users/{id} {
+      allow read: if signed() && (me() == id || isAdmin());
+      allow create: if signed() && me() == id
+        && request.resource.data.roles.admin == false
+        && request.resource.data.roles.repartidor == null
+        && request.resource.data.roles.get('negocio', null) == null
+        && !('negocioId' in request.resource.data)
+        && request.resource.data.estado == 'activo';
+      allow update: if isAdmin() || (signed() && me() == id && (
+          !changed().hasAny(['roles', 'estado', 'uid', 'creado', 'negocioId'])
+          || (changed().hasOnly(['roles'])
+              && request.resource.data.roles.admin == resource.data.roles.admin
+              && request.resource.data.roles.cliente == resource.data.roles.cliente
+              && request.resource.data.roles.get('negocio', null) == resource.data.roles.get('negocio', null)
+              && request.resource.data.roles.repartidor == 'pendiente'
+              && (resource.data.roles.repartidor == null || resource.data.roles.repartidor == 'rechazado'))));
+      allow delete: if false;
+    }
+
+    // Perfil público (nombre, foto, rol): lo ven los usuarios con sesión
+    match /perfiles/{id} {
+      allow read: if signed();
+      allow write: if isAdmin() || (signed() && me() == id
+        && request.resource.data.roles.repartidor == getAfter(path('users', id)).data.roles.repartidor
+        && request.resource.data.estado == getAfter(path('users', id)).data.estado);
+    }
+
+    // Repartidores aprobados (vehículo, disponibilidad, cuentas de cobro, calificación)
+    match /couriers/{id} {
+      allow read: if signed();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (isCourier() && me() == id && onlyKeys(['disponible', 'pos', 'cuentasCobro', 'telefono', 'whatsapp']))
+        || (active() && onlyKeys(['rating', 'ratingCount', 'completados']));
+    }
+
+    // Locales y carta: públicos; solo el admin los edita (los clientes solo califican)
+    match /establishments/{id} {
+      allow read: if true;
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (active() && onlyKeys(['rating', 'ratingCount', 'resenas']))
+        // El dueño edita su menú visual, horario, cobros y abre/cierra; no su nombre, ubicación ni estado.
+        || (isStoreOwner(id) && !changed().hasAny(['id', 'ownerUid', 'activo', 'zona', 'rating', 'ratingCount', 'resenas', 'creado', 'nombre', 'pos', 'lat', 'lng', 'tiendaVirtual', 'categoria']));
+    }
+    match /products/{id} {
+      allow read: if true;
+      allow create: if isAdmin() || isStoreOwner(request.resource.data.tiendaId);
+      allow update: if isAdmin() || (isStoreOwner(resource.data.tiendaId) && request.resource.data.tiendaId == resource.data.tiendaId);
+      allow delete: if isAdmin() || isStoreOwner(resource.data.tiendaId);
+    }
+
+    // Guía de precios: solo repartidores aprobados y admin
+    match /proveedores/{id} { allow read: if isCourier() || isAdmin(); allow write: if isAdmin(); }
+    match /preciosRef/{id} { allow read: if isCourier() || isAdmin(); allow write: if isAdmin(); }
+
+    // Pedidos
+    match /orders/{id} {
+      allow read: if signed() && (isAdmin()
+        || resource.data.clienteId == me()
+        || resource.data.courierId == me()
+        || (isCourier() && resource.data.estado in openStates())
+        || (isCourier() && resource.data.estado == 'buscando_reemplazo')
+        || isStoreOwner(resource.data.tiendaId));
+      allow create: if active()
+        && request.resource.data.clienteId == me()
+        && request.resource.data.courierId == null
+        && (request.resource.data.estado == 'buscando_repartidor'
+            || (request.resource.data.estado == 'esperando_local' && request.resource.data.gestionado == true && request.resource.data.tiendaId != null));
+      allow update: if isAdmin()
+        // Cliente dueño: no puede asignar a alguien que no ofertó ni cambiar la comisión de la oferta
+        || (signed() && resource.data.clienteId == me()
+            && request.resource.data.clienteId == resource.data.clienteId
+            && !changed().hasAny(['gestionado', 'tiendaId', 'pagoLocal', 'localAceptado', 'localRechazo', 'listoLocal', 'items', 'subtotal', 'codigo', 'creado'])
+            // No puede saltarse al local, ni cancelar fuera de plazo, ni cerrar un pedido sin entrega marcada
+            && (resource.data.estado != 'esperando_local' || request.resource.data.estado in ['esperando_local', 'cancelado'])
+            // Recojo en local: el cliente no cambia el estado (lo mueve el local)
+            && (!(resource.data.estado in ['preparando', 'listo_recojo']) || request.resource.data.estado == resource.data.estado)
+            && (request.resource.data.estado != 'cancelado' || resource.data.estado == 'cancelado' || cancelable(resource.data))
+            && (request.resource.data.estado != 'entregado' || resource.data.estado in ['por_confirmar', 'entregado'])
+            // Esperando reemplazo: solo puede seguir esperando (misma tarifa), pedir ofertas nuevas o cancelar
+            && (resource.data.estado != 'buscando_reemplazo'
+                || request.resource.data.estado in ['buscando_repartidor', 'cancelado']
+                || (request.resource.data.estado == 'buscando_reemplazo'
+                    && request.resource.data.precioTotal == resource.data.precioTotal
+                    && request.resource.data.comision == resource.data.comision))
+            && (request.resource.data.courierId == resource.data.courierId
+                || (resource.data.courierId == null
+                    && resource.data.estado in openStates()
+                    && request.resource.data.offers[request.resource.data.ofertaAceptadaId].courierId == request.resource.data.courierId
+                    && request.resource.data.comision == request.resource.data.offers[request.resource.data.ofertaAceptadaId].comision)))
+        // Repartidor aprobado ofertando en un pedido abierto
+        || (isCourier() && resource.data.estado in openStates()
+            && onlyKeys(['offers', 'estado', 'events', 'actualizado'])
+            && request.resource.data.estado in openStates())
+        // Local con panel: confirma el pago y acepta (o rechaza) y avisa cuando está listo
+        || (isStoreOwner(resource.data.get('tiendaId', null)) && resource.data.get('gestionado', false) == true
+            && onlyKeys(['estado', 'events', 'actualizado', 'pagoLocal', 'localAceptado', 'localRechazo', 'listoLocal', 'solicitudRepartidor', 'reembolsos', 'entregaConfirmada'])
+            && ((resource.data.estado == 'esperando_local' && request.resource.data.estado in ['buscando_repartidor', 'cancelado'])
+                || (resource.data.estado == 'esperando_local' && request.resource.data.estado == 'preparando' && resource.data.get('recojo', false) == true)
+                || (resource.data.estado == 'preparando' && request.resource.data.estado == 'listo_recojo' && resource.data.get('recojo', false) == true)
+                || (resource.data.estado == 'listo_recojo' && request.resource.data.estado == 'entregado' && resource.data.get('recojo', false) == true)
+                || request.resource.data.estado == resource.data.estado))
+        // Reemplazo de repartidor
+        || (isCourier() && (releasesOrder() || takesReplacement()))
+        // Repartidor asignado: avanza estados, confirma pagos, chatea y reporta. No puede cerrar el pedido
+        // sin la confirmación del cliente (salvo la autoconfirmación pasados 30 minutos).
+        || (signed() && resource.data.courierId == me()
+            && !changed().hasAny(['clienteId', 'courierId', 'ofertaAceptadaId', 'precioTotal', 'comision', 'offers', 'calificacion', 'calificacionLocal', 'contactoCliente', 'pago', 'items', 'subtotal', 'modalidad', 'gestionado', 'tiendaId', 'pagoLocal', 'localAceptado', 'listoLocal', 'reemplazo', 'asignaciones', 'saldoUsar'])
+            && request.resource.data.estado != 'buscando_reemplazo'
+            && (request.resource.data.estado == resource.data.estado
+                || request.resource.data.estado != 'entregado'
+                || (resource.data.estado == 'por_confirmar' && request.time.toMillis() > resource.data.entregaMarcada + 1800000)));
+      allow delete: if false;
+    }
+
+    // Movimientos de saldo (recargas, ajustes y retiros): solo el admin los registra
+    match /ledger/{id} {
+      allow read: if signed() && (resource.data.uid == me() || isAdmin());
+      allow write: if isAdmin();
+    }
+    match /topups/{id} {
+      allow read: if signed() && (resource.data.uid == me() || isAdmin());
+      allow create: if active() && request.resource.data.uid == me() && request.resource.data.estado == 'pendiente';
+      allow update, delete: if isAdmin();
+    }
+    match /withdrawals/{id} {
+      allow read: if signed() && (resource.data.uid == me() || isAdmin());
+      allow create: if isCourier() && request.resource.data.uid == me() && request.resource.data.estado == 'pendiente';
+      allow update, delete: if isAdmin();
+    }
+
+    // Postulaciones de repartidores
+    match /courierApplications/{id} {
+      allow read: if signed() && (resource.data.uid == me() || isAdmin());
+      allow create: if active() && request.resource.data.uid == me() && request.resource.data.estado == 'pendiente';
+      allow update, delete: if isAdmin();
+    }
+
+    // «Registra tu negocio»: cualquiera puede enviar una solicitud; solo el admin la ve
+    // «Registra tu negocio»: requiere sesión; el dueño ve su propia solicitud
+    match /businessApplications/{id} {
+      allow read: if isAdmin() || (signed() && resource.data.uid == me());
+      allow update, delete: if isAdmin();
+      allow create: if active() && request.resource.data.estado == 'pendiente' && request.resource.data.uid == me();
+    }
+
+    // Auditoría y eventos de aviso
+    match /auditLog/{id} { allow read, write: if isAdmin(); }
+    match /notificationEvents/{id} {
+      allow read, update, delete: if isAdmin();
+      allow create: if request.resource.data.keys().hasOnly(['id', 't', 'tipo', 'canal', 'ref', 'estado']);
+    }
+
+    // Notificaciones: cada uno lee las suyas; «_admins» es la bandeja compartida del admin
+    match /notifications/{to}/items/{nid} {
+      function owner() { return signed() && (me() == to || (to == '_admins' && isAdmin())); }
+      allow read, delete: if owner();
+      allow update: if owner() && onlyKeys(['leida']);
+      allow create: if (signed() || to == '_admins')
+        && request.resource.data.keys().hasOnly(['id', 't', 'texto', 'orderId', 'key', 'leida'])
+        && request.resource.data.leida == false;
+    }
+  }
+}

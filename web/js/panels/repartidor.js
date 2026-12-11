@@ -1,9 +1,9 @@
 /* RAPIDIN · Panel del repartidor (incluye la postulación) */
 import * as api from "../core/api.js";
 import { roadKm, isOpen, statusLabel, hoursLabel } from "../core/store.js";
-import { $, esc, sol, payLogo, payTag, fixBrokenLogos, fmtPhone, normPhone, waLink, run, modal, closeModal, num, chip, payChip, left, ago, empty, avatar, stars, firstName, shortName, contactButtons, telLink, shrinkImage, toast } from "../ui.js";
-import { timeline, orderMap, orderSummaryRows, vehLabel, itemsList, catOf, catIcon, chatShell, chatHandlers, openChat, sendChat } from "./common.js";
-import { mapBox } from "../map.js";
+import { $, esc, sol, payLogo, payTag, fixBrokenLogos, fmtPhone, normPhone, waLink, run, modal, closeModal, num, chip, payChip, left, ago, empty, avatar, stars, firstName, shortName, contactButtons, telLink, shrinkImage, toast, confirmModal } from "../ui.js";
+import { timeline, orderMap, orderSummaryRows, vehLabel, itemsList, catOf, catIcon, chatShell, chatHandlers, openChat, sendChat, payBreakdown, refundList } from "./common.js";
+import { mapBox, drawMapsIn } from "../map.js";
 import { ledgerList, topupModal, reportModal, perfilView, photoPicker, photoBtns, bindPhoto } from "./cliente.js";
 import { openAuth } from "../auth.js";
 
@@ -80,6 +80,7 @@ const disponibles = {
   actions: {
     avail(b, ctx) { run(() => api.setAvailability(ctx.uid, b.dataset.on === "1"), b.dataset.on === "1" ? "Estás disponible. Te avisaremos de pedidos nuevos." : "Dejaste de estar disponible."); },
     offer(b, ctx) { offerModal(ctx, b.dataset.id); },
+    take(b, ctx) { takeModal(ctx, b.dataset.id); },
     withdraw(b, ctx) { run(() => api.withdrawOffer(ctx.uid, b.dataset.id, b.dataset.of), "Retiraste tu oferta. Liberamos la comisión."); },
     topup(b, ctx) { topupModal(ctx, "tu saldo para comisiones"); },
   },
@@ -88,6 +89,7 @@ function dispList(ctx) {
   const db = ctx.db, c = db.couriers[ctx.uid], w = db.wallets[ctx.uid];
   const open = Object.values(db.orders).filter(o => api.OPEN_STATES.includes(o.estado) && o.clienteId !== ctx.uid).sort((a, b) => b.creado - a.creado);
   const disp = api.walletDisponible(w);
+  const swaps = Object.values(db.orders).filter(o => canTake(o, ctx.uid)).sort((a, b) => a.reemplazo.desde - b.reemplazo.desde);
   const head = `<div class="avail-bar ${c.disponible ? "on" : ""}">
       <div><b>${c.disponible ? "Estás disponible" : "No estás disponible"}</b><span>${c.disponible ? "Recibes pedidos de Camaná y puedes ofertar." : "Actívate para ver pedidos y enviar ofertas."}</span></div>
       <button class="switch" type="button" role="switch" aria-checked="${c.disponible}" data-act="avail" data-on="${c.disponible ? "0" : "1"}" aria-label="Disponible"><i></i></button>
@@ -98,8 +100,14 @@ function dispList(ctx) {
       <div class="kpi"><small>Tu calificación</small><b>${c.ratingCount ? `★ ${c.rating.toFixed(1)}` : "Nuevo"}</b><span class="muted">${c.completados} pedidos completados</span></div>
     </div>`;
   if (!c.disponible) return head + empty("Activa «Disponible» para ver pedidos", "Mientras no estés disponible no recibes pedidos ni puedes ofertar.");
-  if (!open.length) return head + empty("No hay pedidos abiertos ahora", "Te avisaremos apenas un cliente publique una solicitud.");
-  return head + `<div class="cards">${open.map(o => {
+  const urgentes = swaps.length ? `<h2 class="sec-t">Reemplazos · tarifa ya aprobada</h2><div class="cards" style="margin-bottom:18px">${swaps.map(o => `<article class="order-card static ${ctx.state.focus === o.id ? "focus" : ""}">
+      <div class="oc-top"><b>${o.codigo}</b><span class="chip warn">Reemplazo</span></div>
+      <p class="oc-desc">${esc(o.descripcion)}</p>
+      <dl class="kv sm">${routeRows(o)}<div><dt>Envío fijo</dt><dd><b class="pos">${sol(o.reemplazo.tarifa)}</b><small>No se puede cambiar</small></dd></div></dl>
+      <div class="oc-foot"><span class="muted">Comisión ${sol(o.comision)}</span>${disp < o.comision ? `<button class="btn small ghost-dark" type="button" data-act="topup">Recargar para tomarlo</button>` : `<button class="btn small teal" type="button" data-act="take" data-id="${o.id}">Ver y tomar</button>`}</div>
+    </article>`).join("")}</div>` : "";
+  if (!open.length) return head + urgentes + (swaps.length ? "" : empty("No hay pedidos abiertos ahora", "Te avisaremos apenas un cliente publique una solicitud."));
+  return head + urgentes + `<div class="cards">${open.map(o => {
     const mineOf = myOffer(o, ctx.uid);
     const com = api.commissionFor(db, o.modalidad, o.distanciaKm);
     const n = Object.values(o.offers).filter(x => x.estado === "activa").length;
@@ -116,9 +124,32 @@ function dispList(ctx) {
       </dl>
       <div class="oc-foot"><span class="muted">${ago(o.creado)} · ${n} ${n === 1 ? "oferta" : "ofertas"}</span>
       ${mineOf && mineOf.estado === "activa" ? `<span class="mine">Tu oferta: <b>${sol(mineOf.total)}</b> · vence ${left(mineOf.vence)} <button class="link" type="button" data-act="withdraw" data-id="${o.id}" data-of="${mineOf.id}">Retirar</button></span>`
-        : mineOf && mineOf.estado !== "retirada" && mineOf.estado !== "vencida" ? `<span class="muted">Ya ofertaste</span>` : disp < com ? `<button class="btn small ghost-dark" type="button" data-act="topup" title="Necesitas ${sol(com)} disponibles para reservar la comisión">Recargar para ofertar · ${sol(com)}</button>` : `<button class="btn small" type="button" data-act="offer" data-id="${o.id}">Ofertar</button>`}</div>
+        : mineOf && !["retirada", "vencida", "rechazada"].includes(mineOf.estado) ? `<span class="muted">Ya ofertaste</span>` : disp < com ? `<button class="btn small ghost-dark" type="button" data-act="topup" title="Necesitas ${sol(com)} disponibles para reservar la comisión">Recargar para ofertar · ${sol(com)}</button>` : `<button class="btn small" type="button" data-act="offer" data-id="${o.id}">Ofertar</button>`}</div>
     </article>`;
   }).join("")}</div>`;
+}
+const canTake = (o, uid) => o.estado === "buscando_reemplazo" && o.reemplazo && o.clienteId !== uid && !o.reemplazo.excluidos.includes(uid);
+function routeRows(o) {
+  const desde = o.tienda?.pos || o.recogida;
+  return `<div><dt>Recoger en</dt><dd>${o.tienda ? `${esc(o.tienda.nombre)}<small>${esc(o.tienda.direccion || "")}</small>` : "Donde tú elijas"}</dd></div>
+    <div><dt>Entrega</dt><dd>${esc(o.entrega.referencia || "Ver mapa")}${desde ? `<small>${roadKm(desde, o.entrega.pos).toFixed(1)} km aprox.</small>` : ""}</dd></div>`;
+}
+function routeMap(o) {
+  const desde = o.tienda?.pos || o.recogida;
+  const markers = [{ pos: o.entrega.pos, type: "entrega", label: "Entrega" }];
+  if (desde) markers.unshift({ pos: desde, type: "tienda", label: o.tienda?.nombre || "Recogida" });
+  return mapBox({ markers, route: desde ? [desde, o.entrega.pos] : null }, { height: 180, key: `pre-${o.id}`, label: "Vista previa de la ruta" });
+}
+function takeModal(ctx, orderId) {
+  const o = ctx.db.orders[orderId];
+  modal(`Reemplazo en ${o.codigo}`, `${routeMap(o)}
+    <p class="m-text" style="margin-top:12px">${esc(o.descripcion)}</p>
+    <dl class="kv">${routeRows(o)}<div><dt>Envío fijo</dt><dd><b>${sol(o.reemplazo.tarifa)}</b></dd></div><div><dt>Total del pedido</dt><dd>${sol(o.precioTotal)}</dd></div><div><dt>Pago del cliente</dt><dd>${payTag(o.pago)}${api.saldoAplicado(o) ? `<small>${sol(api.saldoAplicado(o))} con saldo · cobras ${sol(api.porCobrar(o))}</small>` : ""}</dd></div><div><dt>Comisión</dt><dd>${sol(o.comision)}</dd></div></dl>
+    <div class="m-actions"><button class="btn ghost-dark" type="button" data-mclose>Volver</button><button class="btn teal" type="button" data-mact="ok">Tomar por ${sol(o.reemplazo.tarifa)}</button></div>`,
+    {
+      mount: body => requestAnimationFrame(() => drawMapsIn(body)),
+      ok: async () => { if (await run(() => api.takeReplacement(ctx.uid, orderId), "El servicio es tuyo.")) { closeModal(); ctx.go("#repartidor-entrega", { id: orderId }); } else closeModal(); },
+    });
 }
 function offerModal(ctx, orderId) {
   const db = ctx.db, o = db.orders[orderId], w = db.wallets[ctx.uid];
@@ -150,6 +181,8 @@ function offerModal(ctx, orderId) {
   };
   modal(`Ofertar en ${o.codigo}`, `<form data-mform="of" novalidate>
     ${o.modalidad === "catalogo" ? `<p class="m-text"><b>${esc(o.tienda.nombre)}</b></p>${itemsList(o, { compact: true })}` : `<p class="m-text">${esc(o.descripcion)}</p>`}
+    ${routeMap(o)}
+    <dl class="kv sm" style="margin:10px 0">${routeRows(o)}</dl>
     <div class="two">
       ${o.gestionado ? `<div class="f"><label for="ofC">Productos</label><input class="in" id="ofC" name="c" value="0.00" disabled><span class="hint-s">El cliente ya pagó ${sol(o.subtotal)} al local. Tú solo cobras el envío.</span></div>`
       : o.modalidad === "catalogo" ? `<div class="f"><label for="ofC">Precio del local (S/)</label><input class="in" id="ofC" name="c" value="${o.subtotal.toFixed(2)}" disabled><span class="hint-s">Fijado por el catálogo del local. Solo pones tu tarifa de envío.</span></div>`
@@ -176,6 +209,7 @@ function offerModal(ctx, orderId) {
     {
       mount(body) {
         calc(body);
+        requestAnimationFrame(() => drawMapsIn(body));
         const q = body.querySelector("#gq"); if (!q) return;
         q.addEventListener("keydown", ev => { if (ev.key === "Enter") ev.preventDefault(); });
         renderGuide(body);
@@ -184,10 +218,10 @@ function offerModal(ctx, orderId) {
       gadd(b, body) { sel[b.dataset.id] = (sel[b.dataset.id] || 0) + 1; applyGuide(body); },
       ginc(b, body) { sel[b.dataset.id]++; applyGuide(body); },
       gdec(b, body) { if (--sel[b.dataset.id] <= 0) delete sel[b.dataset.id]; applyGuide(body); },
-      of: f => {
+      of: async f => {
         const c = fijo != null ? fijo : num(f.c.value || "0"), t = num(f.t.value), m = num(f.m.value);
         if (isNaN(c) || isNaN(t) || isNaN(m)) return ($("#ofErr").textContent = "Revisa los montos: usa solo números.");
-        if (run(() => api.submitOffer(ctx.uid, orderId, { costoProductos: c, tarifa: t, tiempo: m, mensaje: f.msg.value }), "Oferta enviada. Te avisaremos si te eligen.")) closeModal();
+        if (await run(() => api.submitOffer(ctx.uid, orderId, { costoProductos: c, tarifa: t, tiempo: m, mensaje: f.msg.value }), "Oferta enviada. Te avisaremos si te eligen.")) closeModal();
       },
     });
 }
@@ -335,7 +369,7 @@ const ofertas = {
       Object.values(db.orders).forEach(o => Object.values(o.offers).forEach(of => { if (of.courierId === ctx.uid) rows.push({ o, of }); }));
       rows.sort((a, b) => b.of.creado - a.of.creado);
       if (!rows.length) return empty("Aún no enviaste ofertas", "Revisa los pedidos disponibles y envía tu primera oferta.", `<a class="btn small" href="#repartidor-disponibles">Ver pedidos</a>`);
-      const L = { activa: ["Esperando al cliente", "warn"], aceptada: ["Aceptada", "ok"], rechazada: ["No elegida", "muted"], vencida: ["Vencida", "muted"], retirada: ["Retirada", "muted"] };
+      const L = { activa: ["Esperando al cliente", "warn"], aceptada: ["Aceptada", "ok"], rechazada: ["No elegida", "muted"], vencida: ["Vencida", "muted"], retirada: ["Retirada", "muted"], reemplazada: ["Reemplazo", "muted"] };
       return `<div class="table-wrap"><table class="table"><thead><tr><th>Pedido</th><th>Total</th><th>Comisión</th><th>Estado</th><th>Enviada</th></tr></thead><tbody>
         ${rows.map(({ o, of }) => `<tr><td><b>${o.codigo}</b><small>${esc(o.descripcion.slice(0, 48))}${o.descripcion.length > 48 ? "…" : ""}</small></td><td>${sol(of.total)}</td><td>${sol(of.comision)}<small>${of.estado === "activa" ? "Reservada" : of.estado === "aceptada" ? (o.estado === "entregado" ? "Cobrada" : "Reservada") : "Liberada"}</small></td>
         <td><span class="chip ${L[of.estado][1]}">${L[of.estado][0]}</span>${of.estado === "activa" ? `<small>Vence ${left(of.vence)}</small>` : ""}</td><td>${ago(of.creado)}</td></tr>`).join("")}
@@ -375,17 +409,17 @@ const entrega = {
   forms: CHAT_R.forms,
   actions: {
     ...CHAT_R.actions,
-    askPay(b, ctx) { const o = ctx.db.orders[ctx.state.id]; if (sendChat(ctx, `Hola, ¿ya pudiste enviar el ${o.pago} de ${sol(o.precioTotal)}? Cuando lo envíes, toca «Ya pagué» en tu pedido.`)) { toast("Le escribimos al cliente por el chat."); openChat(ctx); } },
+    askPay(b, ctx) { const o = ctx.db.orders[ctx.state.id]; if (sendChat(ctx, `Hola, ¿ya pudiste enviar el ${o.pago} de ${sol(api.faltaPagar(o))}? Cuando lo envíes, toca «Ya pagué» en tu pedido.`)) { toast("Le escribimos al cliente por el chat."); openChat(ctx); } },
     next(b, ctx) {
-      const o = ctx.db.orders[ctx.state.id], nuevo = b.dataset.next;
+      const o = ctx.db.orders[ctx.state.id], nuevo = b.dataset.next, falta = api.faltaPagar(o);
       if (nuevo !== "por_confirmar") return run(() => api.advanceOrderState(ctx.uid, o.id, nuevo), "Estado actualizado. Avisamos al cliente.");
       const cl = ctx.db.users[o.clienteId];
       modal("Marcar como entregado", `<form data-mform="d" novalidate>
         <p class="m-text">${esc(firstName(cl.nombre))} confirmará en su app que recibió el pedido. <b>No necesitas foto ni comprobante.</b></p>
-        ${o.pago === "Efectivo" ? `<label class="check"><input type="checkbox" name="cash"> <span>Recibí ${sol(o.precioTotal)} en efectivo.</span></label>` : ""}
+        ${o.pago === "Efectivo" && falta ? `<label class="check"><input type="checkbox" name="cash"> <span>Recibí ${sol(falta)} en efectivo.</span></label>` : ""}
         <p class="hint-s">La comisión de ${sol(o.comision)} se cobra cuando ${esc(firstName(cl.nombre))} confirme. Si no responde en ${ctx.db.config.autoConfirmarMin || 30} minutos, se confirma sola.</p>
         <div class="m-actions"><button class="btn ghost-dark" type="button" data-mclose>Volver</button><button class="btn teal" type="submit">Sí, lo entregué</button></div></form>`,
-        { d: f => { if (run(() => api.advanceOrderState(ctx.uid, o.id, "por_confirmar", { efectivoRecibido: !!f.cash?.checked }), "Listo. Esperamos la confirmación del cliente.")) closeModal(); } });
+        { d: async f => { if (await run(() => api.advanceOrderState(ctx.uid, o.id, "por_confirmar", { efectivoRecibido: !!f.cash?.checked }), "Listo. Esperamos la confirmación del cliente.")) closeModal(); } });
     },
     pay(b, ctx) { run(() => api.confirmOrderPayment(ctx.uid, ctx.state.id, b.dataset.ok === "1"), b.dataset.ok === "1" ? "Pago confirmado." : "Enviamos el pago a revisión."); },
     change(b, ctx) {
@@ -398,6 +432,19 @@ const entrega = {
         { ch: f => { if (run(() => api.proposeOrderChange(ctx.uid, o.id, { nuevoTotal: num(f.t.value), motivo: f.m.value }), "Enviamos el cambio al cliente.")) closeModal(); } });
     },
     report(b, ctx) { reportModal(ctx, ctx.state.id); },
+    refund(b, ctx) { confirmModal("Confirmar devolución", "Márcalo solo si ya le devolviste el dinero al cliente.", "Ya lo devolví", () => run(() => api.confirmRefund(ctx.uid, b.dataset.order, b.dataset.id), "Devolución registrada.")); },
+    swap(b, ctx) {
+      const MOT = ["Se malogró mi vehículo", "Tuve una emergencia", "No puedo llegar a tiempo", "Problema de salud"];
+      modal("Solicitar reemplazo de repartidor", `<form data-mform="sw" novalidate>
+        <p class="m-text">Dejas este servicio y buscamos otro repartidor con la misma tarifa. No se te cobra comisión.</p>
+        <div class="pick-chips" role="group" aria-label="Motivo">${MOT.map(m => `<button type="button" class="pchip" data-mot="${esc(m)}">${esc(m)}</button>`).join("")}</div>
+        <div class="f"><label for="swM">Motivo</label><input class="in" id="swM" name="m" maxlength="200" placeholder="Escribe o elige un motivo"></div>
+        <div class="m-actions"><button class="btn ghost-dark" type="button" data-mclose>Volver</button><button class="btn danger" type="submit">Solicitar reemplazo</button></div></form>`,
+        {
+          mount(body) { body.querySelectorAll("[data-mot]").forEach(x => x.addEventListener("click", () => { body.querySelector("#swM").value = x.dataset.mot; })); },
+          sw: async f => { const id = ctx.state.id; if (await run(() => api.requestReplacement(ctx.uid, id, f.m.value), "Pedimos el reemplazo. Gracias por avisar.")) { closeModal(); ctx.go("#repartidor-asignados"); } },
+        });
+    },
   },
 };
 function entregaDetail(ctx) {
@@ -405,19 +452,23 @@ function entregaDetail(ctx) {
   const cl = db.users[o.clienteId], of = o.offers[o.ofertaAceptadaId];
   const next = api.nextStateFor(o.estado);
   const active = api.ACTIVE_STATES.includes(o.estado);
-  const needsPay = next === "por_confirmar" && api.METODOS_DIRECTOS.includes(o.pago) && o.estadoPago !== "confirmado";
+  const falta = api.faltaPagar(o), resto = api.porCobrar(o);
+  const needsPay = next === "por_confirmar" && api.METODOS_DIRECTOS.includes(o.pago) && falta > 0;
   const pend = o.cambios.find(c => c.estado === "pendiente");
   let pago = "";
-  if (api.METODOS_DIRECTOS.includes(o.pago)) pago = `<div class="pay-state"><div>${payLogo(o.pago, "sm")}<b>${sol(o.precioTotal)} por ${esc(o.pago)}</b>${payChip(o.estadoPago)}</div>
-    ${o.estadoPago === "marcado" ? `<p class="pay-alert">${esc(firstName(cl.nombre))} dice que ya te pagó. Abre tu ${esc(o.pago)} y revisa que llegaron <b>${sol(o.precioTotal)}</b>.</p><div class="row-btns"><button class="btn small ghost-dark" type="button" data-act="pay" data-ok="0">Aún no me llega</button><button class="btn small teal" type="button" data-act="pay" data-ok="1">Sí, recibí el pago</button></div>`
+  if (o.pago !== "Saldo RAPIDIN" && !resto) pago = `<div class="pay-state"><div>${payLogo("Saldo RAPIDIN", "sm")}<b>Pagado con saldo: no cobres nada</b></div><p class="muted">Se acredita a tus ganancias cuando se confirme la entrega.</p></div>`;
+  else if (api.METODOS_DIRECTOS.includes(o.pago)) pago = `<div class="pay-state"><div>${payLogo(o.pago, "sm")}<b>${sol(falta || resto)} por ${esc(o.pago)}</b>${payChip(o.estadoPago)}</div>
+    ${o.estadoPago === "marcado" ? `<p class="pay-alert">${esc(firstName(cl.nombre))} dice que ya te pagó. Abre tu ${esc(o.pago)} y revisa que llegaron <b>${sol(falta)}</b>.</p><div class="row-btns"><button class="btn small ghost-dark" type="button" data-act="pay" data-ok="0">Aún no me llega</button><button class="btn small teal" type="button" data-act="pay" data-ok="1">Sí, recibí el pago</button></div>`
       : o.estadoPago === "pendiente" ? `<p class="muted">${esc(firstName(cl.nombre))} aún no toca «Ya pagué». Si ya te llegó, confírmalo; si no, recuérdale por el chat.</p><div class="row-btns"><button class="btn small ghost-dark" type="button" data-act="askPay">Recordar el pago</button><button class="btn small teal" type="button" data-act="pay" data-ok="1">Ya me llegó</button></div>`
       : o.estadoPago === "en_revision" ? `<p class="muted">Le avisamos a ${esc(firstName(cl.nombre))} que no ves el pago. Si te llega, confírmalo.</p><div class="row-btns"><button class="btn small ghost-dark" type="button" data-act="askPay">Escribir al cliente</button><button class="btn small teal" type="button" data-act="pay" data-ok="1">Ya me llegó</button></div>` : ""}</div>`;
-  else if (o.pago === "Efectivo") pago = `<div class="pay-state"><div>${payLogo("Efectivo", "sm")}<b>Cobra ${sol(o.precioTotal)} en efectivo</b>${payChip(o.estadoPago)}</div><p class="muted">Confirmarás el cobro al marcar la entrega.</p></div>`;
+  else if (o.pago === "Efectivo") pago = `<div class="pay-state"><div>${payLogo("Efectivo", "sm")}<b>${falta ? `Cobra ${sol(falta)}` : `Cobraste ${sol(resto)}`} en efectivo</b>${payChip(o.estadoPago)}</div><p class="muted">Confirmarás el cobro al marcar la entrega.</p></div>`;
   else pago = `<div class="pay-state"><div>${payLogo("Saldo RAPIDIN", "sm")}<b>${sol(o.precioTotal)} con saldo RAPIDIN</b>${payChip(o.estadoPago)}</div><p class="muted">Se acredita a tus ganancias cuando confirmes la entrega.</p></div>`;
+  pago += payBreakdown(o);
   return `
   <div class="det-head"><div><span class="muted">${o.codigo} · ${api.MODALIDAD[o.modalidad]}</span><h2>${o.modalidad === "catalogo" ? `Pedido del Market · ${esc(o.tienda.nombre)}` : esc(o.descripcion)}</h2></div>${chip(o.estado)}</div>
   <div class="grid-2">
     <div class="stack">
+      ${refundList(o, { filter: r => r.de === ctx.uid, label: "Ya devolví el dinero" })}
       ${active ? `<section class="card action-card">
         <small>Siguiente paso</small>
         ${o.estado === "camino_a_entrega" ? `<p>Vas camino al cliente. Cuando estés a menos de ${db.config.umbralCercaM} m le avisamos que estás cerca.</p>` : ""}
@@ -442,6 +493,7 @@ function entregaDetail(ctx) {
       ${o.cambios.filter(c => c.estado !== "pendiente").slice(-1).map(c => `<div class="banner ${c.estado === "aprobado" ? "ok" : "bad"}">El cliente ${c.estado === "aprobado" ? "aprobó" : "rechazó"} el cambio a ${sol(c.nuevoTotal)}.</div>`).join("")}
       <div class="row-btns">
         ${active && !o.gestionado && api.ESTADOS.indexOf(o.estado) < api.ESTADOS.indexOf("camino_a_entrega") && !pend ? `<button class="btn small ghost-dark" type="button" data-act="change">Proponer cambio de precio o producto</button>` : ""}
+        ${api.REASIGNABLE.includes(o.estado) ? api.pagoEntregado(o) ? `<span class="hint-s">¿No puedes continuar? El cliente ya pagó: devuélvele el dinero y pide el reemplazo a soporte.</span>` : `<button class="btn small ghost-dark" type="button" data-act="swap">Solicitar reemplazo de repartidor</button>` : ""}
         <button class="btn small ghost-dark" type="button" data-act="report">Reportar al cliente</button>
       </div>
       ${o.reportes.filter(r => r.por === ctx.uid).map(r => `<div class="banner ${r.estado === "abierto" ? "warn" : "ok"}"><b>Tu reporte (${esc(r.motivo || "Otro")}):</b> ${esc(r.texto)}${r.respuesta ? `<br><b>Respuesta:</b> ${esc(r.respuesta)}` : " · En revisión"}</div>`).join("")}
@@ -537,7 +589,7 @@ export default {
   },
   nav(u, db) {
     if (u.roles.repartidor !== "aprobado") return [{ id: "postulacion", label: "Mi postulación", icon: "log" }];
-    const open = Object.values(db.orders).filter(o => api.OPEN_STATES.includes(o.estado) && o.clienteId !== u.uid && !myOffer(o, u.uid)).length;
+    const open = Object.values(db.orders).filter(o => (api.OPEN_STATES.includes(o.estado) && o.clienteId !== u.uid && !myOffer(o, u.uid)) || canTake(o, u.uid)).length;
     const act = Object.values(db.orders).filter(o => o.courierId === u.uid && api.ACTIVE_STATES.includes(o.estado)).length;
     return [
       { id: "disponibles", label: "Pedidos disponibles", short: "Pedidos", icon: "list", badge: db.couriers[u.uid]?.disponible ? open || "" : "" },

@@ -47,7 +47,7 @@ export function timeAgo(t) {
 export const secondsLeft = t => Math.max(0, Math.round((t - Date.now()) / 1000));
 export const fmtLeft = t => { const s = secondsLeft(t); return s ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : "Vencida"; };
 
-const TONE = { por_confirmar: "info",
+const TONE = { por_confirmar: "info", preparando: "info", listo_recojo: "ok",
   esperando_local: "warn", buscando_repartidor: "warn", ofertas_recibidas: "accent", oferta_aceptada: "info", repartidor_asignado: "info",
   camino_a_recogida: "info", en_establecimiento: "info", pedido_recogido: "info", camino_a_entrega: "info",
   repartidor_cerca: "accent", entregado: "ok", cancelado: "muted", en_revision: "bad",
@@ -68,13 +68,30 @@ export function toast(msg, tone = "ok") {
   setTimeout(() => el.remove(), 4300);
 }
 /** Ejecuta una acción del backend y muestra el error de forma amable. */
+const pendientes = new Set();
+let ultimaAccion = 0;
+/** true justo después de una acción propia (para no repetir su aviso). */
+export const actedRecently = () => Date.now() - ultimaAccion < 2500;
+function falla(e) {
+  if (e instanceof ApiError) toast(e.message, "bad");
+  else if (e?.code === "permission-denied") toast("No tienes permiso para guardar ese cambio.", "bad");
+  else if (e?.code === "unavailable") toast("Sin conexión. Revisa tu internet e intenta de nuevo.", "bad");
+  else { console.error(e); toast("Algo salió mal. Intenta de nuevo.", "bad"); }
+  return false;
+}
+/** Ejecuta una acción y avisa el resultado. Si es una transacción devuelve una promesa (usar con await),
+ *  e ignora un segundo toque mientras la misma acción sigue en curso. */
 export function run(fn, okMsg) {
-  try { const r = fn(); if (okMsg) toast(okMsg); return r ?? true; }
-  catch (e) {
-    if (e instanceof ApiError) toast(e.message, "bad");
-    else { console.error(e); toast("Algo salió mal. Intenta de nuevo.", "bad"); }
-    return false;
-  }
+  ultimaAccion = Date.now();
+  const done = r => { ultimaAccion = Date.now(); if (okMsg) toast(okMsg); return r ?? true; };
+  const clave = fn.toString() + (okMsg || "");
+  if (pendientes.has(clave)) return Promise.resolve(false);
+  try {
+    const r = fn();
+    if (typeof r?.then !== "function") return done(r);
+    pendientes.add(clave);
+    return r.then(done, falla).finally(() => pendientes.delete(clave));
+  } catch (e) { return falla(e); }
 }
 
 /* ---------- Ventana modal de la app ---------- */

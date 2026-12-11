@@ -4,7 +4,7 @@ import * as api from "../core/api.js";
 import { roadKm, MAP, isOpen as storeOpen, statusLabel, hoursLabel, is24h, ESPECIALIDADES, espIcon } from "../core/store.js";
 import { $, $$, esc, sol, fmtPhone, normPhone, waLink, toast, run, modal, closeModal, confirmModal, formData, num, chip, payChip, left, ago, empty, avatar, stars, firstName, payLogo, payTag, fixBrokenLogos, contactButtons, shrinkImage } from "../ui.js";
 import { createPicker, latLngToPos, inZone } from "../map.js";
-import { timeline, orderMap, courierMini, orderSummaryRows, itemsList, catOf, catIcon, productThumb, coverStyle, chatShell, chatHandlers, openChat, ratingTag, tagsLine, storeLogo, catBar, switchCtl } from "./common.js";
+import { timeline, orderMap, courierMini, orderSummaryRows, itemsList, catOf, catIcon, productThumb, coverStyle, chatShell, chatHandlers, openChat, trackCard, payBreakdown, refundList, ratingTag, tagsLine, storeLogo, catBar, switchCtl } from "./common.js";
 import { initHScroll } from "../hscroll.js";
 import { openAuth } from "../auth.js";
 
@@ -38,7 +38,20 @@ export const shopCart = {
 };
 
 /** Entrega y pago: compartidos entre el Market y el pedido libre. */
-const deliv = { pos: null, referencia: "", addrId: null, pago: "Efectivo", guardar: false, nombreDir: "" };
+const deliv = { pos: null, referencia: "", addrId: null, pago: "Efectivo", guardar: false, nombreDir: "", usar: "no", usarMonto: "", recojo: false };
+const saldoDe = ctx => api.saldoDisponible(ctx.db.wallets[ctx.uid] || { saldo: 0, retenido: 0 });
+/** Cuánto de la billetera pidió usar junto con otro medio de pago. */
+const saldoPedido = ctx => (!ctx.db.config.saldoClienteHabilitado || deliv.pago === "Saldo RAPIDIN" || deliv.usar === "no" ? 0 : deliv.usar === "todo" ? saldoDe(ctx) : num(deliv.usarMonto) || 0);
+function walletBlock(ctx) {
+  const disp = saldoDe(ctx);
+  if (!(disp > 0)) return "";
+  return `<div class="wallet-use" id="wUse" ${deliv.pago === "Saldo RAPIDIN" ? "hidden" : ""}>
+    <span class="lbl">Usar saldo de mi billetera <span class="opt">· tienes ${sol(disp)}</span></span>
+    <div class="pick-chips" role="radiogroup" aria-label="Usar saldo de mi billetera">${[["no", "No usar"], ["parte", "Una parte"], ["todo", "Todo mi saldo"]].map(([k, l]) => `<label class="pchip-r"><input type="radio" name="usar" value="${k}" data-change="usar" ${deliv.usar === k ? "checked" : ""}><span class="pchip">${l}</span></label>`).join("")}</div>
+    <input class="in sm" id="wMonto" data-input="usarMonto" inputmode="decimal" placeholder="Monto en S/" value="${esc(deliv.usarMonto)}" aria-label="Monto de saldo a usar" ${deliv.usar === "parte" ? "" : "hidden"}>
+    <small class="hint-s">El saldo se aplica cuando eliges la oferta; la diferencia la pagas con el medio que marcaste.</small>
+  </div>`;
+}
 function initDeliv(user) {
   if (deliv.pos || deliv._init) return;
   deliv._init = true;
@@ -74,6 +87,7 @@ function paymentBlock(ctx, montoRef, { title = "Pago", hint = "Pagas recién al 
     <div class="pay-pills" role="radiogroup" aria-label="Medio de pago">${opciones.map(p => `
       <label class="pay-pill"><input type="radio" name="pago" value="${p.id}" data-change="pago" ${deliv.pago === p.id ? "checked" : ""}>${payLogo(p.id, "xs")}<span>${SHORT[p.id] || p.id}${p.id === "Saldo RAPIDIN" ? ` <small>${sol(disp)}</small>` : ""}</span></label>`).join("")}</div>
     <p class="banner warn" id="saldoWarn" style="margin:10px 0 0" ${deliv.pago === "Saldo RAPIDIN" && montoRef != null && disp < montoRef ? "" : "hidden"}>Tu saldo (${sol(disp)}) no alcanza para los productos. Recarga o elige otro medio.</p>
+    ${noSaldo ? "" : db.config.saldoClienteHabilitado ? walletBlock(ctx) : ""}
   </section>`;
 }
 /* Pago de los productos directo al local (locales con Panel de negocio) */
@@ -148,9 +162,10 @@ const delivActions = {
 };
 const delivChanges = {
   dsave(el) { deliv.guardar = el.checked; const n = $("#dName"); n.disabled = !el.checked; if (el.checked) n.focus(); },
-  pago(el, ctx) { deliv.pago = el.value; barRefresh?.(ctx); },
+  pago(el, ctx) { deliv.pago = el.value; const w = $("#wUse"); if (w) w.hidden = el.value === "Saldo RAPIDIN"; barRefresh?.(ctx); },
+  usar(el) { deliv.usar = el.value; const m = $("#wMonto"); m.hidden = el.value !== "parte"; if (!m.hidden) m.focus(); },
 };
-const delivInputs = { dref(el) { deliv.referencia = el.value; }, dname(el) { deliv.nombreDir = el.value; } };
+const delivInputs = { dref(el) { deliv.referencia = el.value; }, dname(el) { deliv.nombreDir = el.value; }, usarMonto(el) { deliv.usarMonto = el.value; } };
 let currentPicker = null, barRefresh = null;
 function validateDelivery(errEl) {
   if (!deliv.pos) { errEl.textContent = "Marca dónde recibes tu pedido."; showMapBox(true); $("#dlBox")?.scrollIntoView({ behavior: "smooth", block: "center" }); return false; }
@@ -253,8 +268,8 @@ const tienda = {
           <div class="hs-track">${secciones.map((s, i) => `<a href="#cliente-tienda" data-act="jump" data-s="${i}">${esc(s)}</a>`).join("")}</div>
           <button type="button" class="hs-arrow next" data-hs-dir="1" aria-label="Más secciones" tabindex="-1"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button></nav>` : ""}
         ${secciones.map((s, i) => `<section class="card" id="sec-${i}"><h2 class="card-t">${esc(s)}</h2><div class="prod-list">${prods.filter(p => p.seccion === s).map(p => `
-          <article class="prod${p.disponible ? "" : " off"}">${productThumb(p, e.categoria)}
-            <div class="pr-main"><b>${esc(p.nombre)}</b>${p.descripcion ? `<span>${esc(p.descripcion)}</span>` : ""}<strong>${sol(p.precio)}</strong></div>
+          <article class="prod${p.disponible ? "" : " off"}"><button type="button" class="pr-open" data-act="prod" data-id="${p.id}" aria-label="Ver detalle de ${esc(p.nombre)}">${productThumb(p, e.categoria)}
+            <span class="pr-main"><b>${esc(p.nombre)}</b>${p.descripcion ? `<span>${esc(p.descripcion)}</span>` : ""}<strong>${sol(p.precio)}</strong></span></button>
             <div class="pr-ctl" data-ctl="${p.id}">${ctlHtml(p, open && p.disponible, e.id)}</div>
           </article>`).join("")}</div></section>`).join("") || empty("Catálogo vacío", "Este local todavía no publicó productos.")}
         <section class="card"><div class="card-head"><h2 class="card-t">Opiniones</h2>${ratingTag(e)}</div>
@@ -276,10 +291,36 @@ const tienda = {
     },
     inc(b, ctx) { setQty(b.dataset.id, (cart.items[b.dataset.id] || 0) + 1); refreshCart(ctx); },
     dec(b, ctx) { setQty(b.dataset.id, (cart.items[b.dataset.id] || 0) - 1); refreshCart(ctx); },
+    prod(b, ctx) { productSheet(ctx, b.dataset.id); },
     checkout(b, ctx) { ctx.go("#cliente-checkout", { ...ctx.state }); },
     jump(b, ev) { document.getElementById(`sec-${b.dataset.s}`)?.scrollIntoView({ behavior: "smooth", block: "start" }); },
   },
 };
+/** Ficha del producto: todo el detalle antes de agregarlo al carrito. */
+function productSheet(ctx, pid) {
+  const db = ctx.db, p = db.products[pid], e = p && db.establishments[p.tiendaId]; if (!p || !e) return;
+  const buy = storeOpen(e) && p.disponible, enCarrito = cart.tiendaId === e.id ? cart.items[pid] || 0 : 0;
+  let qty = 1;
+  const total = () => sol(p.precio * qty);
+  modal(p.nombre, `<div class="pd">
+    <div class="pd-img">${p.img ? `<img src="${p.img}" alt="${esc(p.nombre)}">` : `<span class="ph" style="--cat:${catOf(e.categoria).c}">${catIcon(e.categoria)}</span>`}</div>
+    <div class="pd-head"><div><h3>${esc(p.nombre)}</h3>${p.seccion ? `<span class="chip muted">${esc(p.seccion)}</span>` : ""}</div><strong class="pd-price">${sol(p.precio)}</strong></div>
+    ${p.descripcion ? `<p class="pd-desc">${esc(p.descripcion)}</p>` : `<p class="pd-desc muted">Este producto no tiene descripción.</p>`}
+    <dl class="kv sm"><div><dt>Local</dt><dd>${esc(e.nombre)}</dd></div>${e.tiempoPrep ? `<div><dt>Preparación</dt><dd>~${e.tiempoPrep} min</dd></div>` : ""}<div><dt>Disponibilidad</dt><dd>${p.disponible ? (storeOpen(e) ? "Disponible" : "Local cerrado ahora") : "Agotado"}</dd></div></dl>
+    ${enCarrito ? `<p class="hint-s">Ya tienes ${enCarrito} en tu carrito.</p>` : ""}
+    <div class="pd-bar">
+      <div class="stepper" role="group" aria-label="Cantidad"><button type="button" data-mact="dec" aria-label="Quitar uno" ${buy ? "" : "disabled"}>−</button><b id="pdQ">1</b><button type="button" data-mact="inc" aria-label="Agregar uno" ${buy ? "" : "disabled"}>+</button></div>
+      <button class="btn teal" type="button" data-mact="add" ${buy ? "" : "disabled"}>${buy ? `Agregar · <span id="pdT">${total()}</span>` : p.disponible ? "Local cerrado" : "Agotado"}</button>
+    </div></div>`, {
+    dec: (x, body) => { qty = Math.max(1, qty - 1); $("#pdQ", body).textContent = qty; $("#pdT", body).textContent = total(); },
+    inc: (x, body) => { qty = Math.min(30, qty + 1); $("#pdQ", body).textContent = qty; $("#pdT", body).textContent = total(); },
+    add: () => {
+      const go = () => { if (cart.tiendaId !== e.id) cart = { tiendaId: e.id, items: {}, nota: "" }; setQty(pid, Math.min(30, (cart.items[pid] || 0) + qty)); refreshCart(ctx); closeModal(); toast(`${qty} × ${p.nombre} en tu carrito.`); };
+      if (cart.tiendaId && cart.tiendaId !== e.id && cartCount()) return confirmModal("¿Empezar un carrito nuevo?", `Tu carrito tiene productos de ${db.establishments[cart.tiendaId]?.nombre || "otro local"}. Cada pedido del Market es de un solo local.`, "Vaciar y agregar", go);
+      go();
+    },
+  });
+}
 function ctlHtml(p, canBuy, sid) {
   if (!p.disponible) return `<span class="chip muted">Agotado</span>`;
   const q = cart.tiendaId === sid ? cart.items[p.id] || 0 : 0;
@@ -313,7 +354,8 @@ const checkout = {
     initDeliv(ctx.user);
     const db = ctx.db, e = db.establishments[cart.tiendaId], lines = cartLines(db);
     if (!e || !lines.length) return empty("Tu carrito está vacío", "Elige un local del Market y agrega productos.", `<a class="btn small" href="#cliente-market">Ir al Market</a>`);
-    const open = storeOpen(e), managed = api.storeManaged(e);
+    const open = storeOpen(e), managed = api.storeManaged(e), recojo = managed && deliv.recojo;
+    if (!managed) deliv.recojo = false;
     return `<form class="qa" data-form="confirm" novalidate>
       <a class="back" href="#cliente-tienda" data-act="backStore">← Seguir comprando</a>
       <section class="qa-card">
@@ -322,18 +364,23 @@ const checkout = {
         ${cart.nota ? "" : `<button type="button" class="link add-note" data-act="note">+ Agregar indicaciones</button>`}
         <textarea class="in sm" id="coNota" rows="2" data-input="nota" placeholder="Ej.: Pollo con ají aparte." maxlength="200" ${cart.nota ? "" : "hidden"} aria-label="Indicaciones para el local">${esc(cart.nota || "")}</textarea>
       </section>
-      ${deliveryBlock(ctx)}
-      ${managed ? storePayBlock(ctx, e, cartSubtotal(db)) + paymentBlock(ctx, null, { title: "2 · Pago del envío", hint: "Al repartidor que elijas, solo por el envío", noSaldo: true })
+      ${managed ? `<section class="qa-card"><div class="qa-h"><h3>¿Cómo recibes tu pedido?</h3></div>
+        <div class="seg2" role="radiogroup" aria-label="Cómo recibes tu pedido">
+          <label><input type="radio" name="modo" value="delivery" data-change="modo" ${recojo ? "" : "checked"}><span><b>Delivery</b><small>Un repartidor te lo lleva</small></span></label>
+          <label><input type="radio" name="modo" value="recojo" data-change="modo" ${recojo ? "checked" : ""}><span><b>Recojo en el local</b><small>Tú vas por él · sin envío</small></span></label>
+        </div></section>` : ""}
+      ${recojo ? "" : deliveryBlock(ctx)}
+      ${managed ? storePayBlock(ctx, e, cartSubtotal(db)) + (recojo ? "" : paymentBlock(ctx, null, { title: "2 · Pago del envío", hint: "Al repartidor que elijas, solo por el envío", noSaldo: true }))
         : paymentBlock(ctx, cartSubtotal(db))}
-      <p class="qa-foot">${managed ? `Tus productos ya quedan pagados al local. Los repartidores te ofertan solo el envío y eliges el que prefieras. Puedes cancelar mientras ${esc(e.nombre)} no acepte tu pedido.` : "El envío lo ofertan los repartidores en segundos. Eliges uno y recién ahí pagas. Solo él verá tu WhatsApp."}</p>
-      ${actionBar(!open ? "Local cerrado" : managed ? "Enviar pedido al local" : "Pedir ahora", !open)}
+      <p class="qa-foot">${recojo ? `Pagas tus productos al local y ${esc(e.nombre)} los prepara. Te avisamos cuando estén listos para que pases a recogerlos. Puedes cancelar mientras el local no acepte tu pedido.` : managed ? `Tus productos ya quedan pagados al local. Los repartidores te ofertan solo el envío y eliges el que prefieras. Puedes cancelar mientras ${esc(e.nombre)} no acepte tu pedido.` : "El envío lo ofertan los repartidores en segundos. Eliges uno y recién ahí pagas. Solo él verá tu WhatsApp."}</p>
+      ${actionBar(!open ? "Local cerrado" : recojo ? "Enviar pedido para recoger" : managed ? "Enviar pedido al local" : "Pedir ahora", !open)}
     </form>`;
   },
   mount(root, ctx) {
     const e = ctx.db.establishments[cart.tiendaId]; if (!e) return;
     draft.pickMode = "entrega";
     currentPicker = mountDelivery(root, ctx, { shop: () => e.pos, shopLabel: () => e.nombre, changed: () => barRefresh(ctx) });
-    barRefresh = c => { const el = $("#qaSum"); if (!el) return; const mg = api.storeManaged(c.db.establishments[cart.tiendaId]); el.innerHTML = `<b>${sol(cartSubtotal(c.db))} <small>${mg ? (spay.pagado ? "· pagado al local" : "· falta pagar al local") : "+ envío"}</small></b><span>${cartCount()} producto${cartCount() === 1 ? "" : "s"} · ${delivLabel(c)} · Envío: ${esc(SHORT[deliv.pago] || deliv.pago)}</span>`; const w = $("#saldoWarn"); if (w) w.hidden = !(deliv.pago === "Saldo RAPIDIN" && api.saldoDisponible(c.db.wallets[c.uid] || {}) < cartSubtotal(c.db)); };
+    barRefresh = c => { const el = $("#qaSum"); if (!el) return; const mg = api.storeManaged(c.db.establishments[cart.tiendaId]), rc = mg && deliv.recojo; el.innerHTML = `<b>${sol(cartSubtotal(c.db))} <small>${mg ? (spay.pagado ? "· pagado al local" : "· falta pagar al local") : "+ envío"}</small></b><span>${cartCount()} producto${cartCount() === 1 ? "" : "s"} · ${rc ? "Recojo en el local · sin envío" : `${delivLabel(c)} · Envío: ${esc(SHORT[deliv.pago] || deliv.pago)}`}</span>`; const w = $("#saldoWarn"); if (w) w.hidden = !(deliv.pago === "Saldo RAPIDIN" && api.saldoDisponible(c.db.wallets[c.uid] || {}) < cartSubtotal(c.db)); };
     barRefresh(ctx);
   },
   actions: {
@@ -344,18 +391,19 @@ const checkout = {
     inc(b, ctx) { setQty(b.dataset.id, (cart.items[b.dataset.id] || 0) + 1); refreshCheckout(ctx); },
     dec(b, ctx) { setQty(b.dataset.id, (cart.items[b.dataset.id] || 0) - 1); if (!cartCount()) return ctx.rerender(); refreshCheckout(ctx); },
   },
-  changes: { ...delivChanges, ...spayChanges },
+  changes: { ...delivChanges, ...spayChanges, modo(el, ctx) { deliv.recojo = el.value === "recojo"; ctx.rerender(); } },
   inputs: { ...delivInputs, nota(el) { cart.nota = el.value; saveCart(); } },
   forms: {
     confirm(f, ctx) {
       const err = $("#qaErr"); err.textContent = "";
-      if (!validateDelivery(err)) return;
+      const managed = api.storeManaged(ctx.db.establishments[cart.tiendaId]), recojo = managed && deliv.recojo;
+      if (!recojo && !validateDelivery(err)) return;
       const items = Object.entries(cart.items).map(([productId, cantidad]) => ({ productId, cantidad }));
-      const managed = api.storeManaged(ctx.db.establishments[cart.tiendaId]);
       if (managed && !spay.pagado) { $("#spBox")?.scrollIntoView({ behavior: "smooth", block: "center" }); return (err.textContent = "Paga tus productos al local y marca «Ya pagué»."); }
-      const id = run(() => api.createOrder(ctx.uid, { modalidad: "catalogo", tiendaId: cart.tiendaId, items, nota: cart.nota, entrega: { pos: deliv.pos, referencia: deliv.referencia.trim() }, pago: deliv.pago, pagoLocal: managed ? { metodo: spay.metodo, pagado: spay.pagado } : null }), managed ? "Pedido enviado. El local está revisando tu pago." : "Pedido publicado. Ya estamos buscando repartidores.");
+      const id = run(() => api.createOrder(ctx.uid, { modalidad: "catalogo", tiendaId: cart.tiendaId, items, nota: cart.nota, entrega: { pos: deliv.pos, referencia: deliv.referencia.trim() }, pago: deliv.pago, saldoUsar: managed ? 0 : saldoPedido(ctx), recojo, pagoLocal: managed ? { metodo: spay.metodo, pagado: spay.pagado } : null }), managed ? "Pedido enviado. El local está revisando tu pago." : "Pedido publicado. Ya estamos buscando repartidores.");
       if (!id) return;
-      maybeSaveAddress(ctx);
+      if (!recojo) maybeSaveAddress(ctx);
+      deliv.recojo = false;
       cart = { tiendaId: null, items: {}, nota: "" }; saveCart(); Object.assign(spay, { tienda: null, pagado: false });
       ctx.go("#cliente-pedido", { id });
     },
@@ -495,7 +543,7 @@ const nuevo = {
           return ctx.go("#cliente-checkout");
         }
         if (!validateDelivery(err)) return;
-        const id = run(() => api.createOrder(ctx.uid, { modalidad: "catalogo", tiendaId: draft.tiendaId, items: lines.map(l => ({ productId: l.p.id, cantidad: l.q })), nota: draft.nota, entrega: { pos: deliv.pos, referencia: deliv.referencia.trim() }, pago: deliv.pago }), "Pedido publicado. Ya estamos buscando repartidores.");
+        const id = run(() => api.createOrder(ctx.uid, { modalidad: "catalogo", tiendaId: draft.tiendaId, items: lines.map(l => ({ productId: l.p.id, cantidad: l.q })), nota: draft.nota, entrega: { pos: deliv.pos, referencia: deliv.referencia.trim() }, pago: deliv.pago, saldoUsar: saldoPedido(ctx) }), "Pedido publicado. Ya estamos buscando repartidores.");
         if (!id) return;
         maybeSaveAddress(ctx);
         cart = { tiendaId: null, items: {}, nota: "" }; saveCart();
@@ -513,7 +561,7 @@ const nuevo = {
         } else { const e = db.establishments[draft.tiendaId]; tienda = { id: e.id, nombre: e.nombre, direccion: e.direccion, pos: e.pos }; }
       }
       if (!validateDelivery(err)) return;
-      const id = run(() => api.createOrder(ctx.uid, { modalidad: draft.modalidad, descripcion: draft.descripcion, nota: draft.modalidad === "tienda" ? draft.nota : "", tienda, entrega: { pos: deliv.pos, referencia: deliv.referencia.trim() }, pago: deliv.pago }), "Pedido publicado. Ya estamos buscando repartidores.");
+      const id = run(() => api.createOrder(ctx.uid, { modalidad: draft.modalidad, descripcion: draft.descripcion, nota: draft.modalidad === "tienda" ? draft.nota : "", tienda, entrega: { pos: deliv.pos, referencia: deliv.referencia.trim() }, pago: deliv.pago, saldoUsar: saldoPedido(ctx) }), "Pedido publicado. Ya estamos buscando repartidores.");
       if (!id) return;
       maybeSaveAddress(ctx);
       Object.assign(draft, { nota: "", shopq: "", shopCat: "", shopAll: false, modalidad: "libre", descripcion: "", tiendaId: "", otra: { nombre: "", direccion: "", pos: null }, pickMode: "entrega" });
@@ -687,34 +735,55 @@ const pedido = {
     sort(b, ctx) { ctx.state.sort = b.dataset.sort; ctx.rerender(); },
     accept(b, ctx) {
       const o = ctx.db.orders[ctx.state.id], of = o.offers[b.dataset.id], u = ctx.db.users[of.courierId];
-      modal("Aceptar oferta", `
+      const disp = saldoDe(ctx), billetera = ctx.db.config.saldoClienteHabilitado && o.pago !== "Saldo RAPIDIN" && !o.gestionado && disp > 0;
+      const inicial = Math.min(o.saldoUsar || 0, disp, of.total);
+      const texto = usar => o.pago === "Saldo RAPIDIN" ? `Retendremos ${sol(of.total)} de tu saldo y se descontarán al confirmar la entrega.`
+        : `${usar ? `Usas ${sol(usar)} de tu saldo. ` : ""}${of.total - usar <= 0 ? "No tienes que pagar nada al repartidor." : o.pago === "Efectivo" ? `Pagarás ${sol(of.total - usar)} en efectivo al recibir.` : `Pagarás ${sol(of.total - usar)} por ${o.pago} a ${firstName(u.nombre)}.`}`;
+      modal("Aprobar tarifa", `
         ${courierMini(ctx.db, of.courierId)}
         <dl class="kv" style="margin-top:14px">
+          <div><dt>Recoge en</dt><dd>${o.tienda ? `${esc(o.tienda.nombre)}<small>${esc(o.tienda.direccion || "")}</small>` : "Donde convenga comprar"}</dd></div>
+          <div><dt>Entrega en</dt><dd>${esc(o.entrega.referencia || "El punto marcado en el mapa")}</dd></div>
           ${of.costoProductos ? `<div><dt>${o.modalidad === "catalogo" ? "Productos (precio del local)" : "Productos (estimado)"}</dt><dd>${sol(of.costoProductos)}</dd></div>` : ""}
-          <div><dt>Envío</dt><dd>${sol(of.tarifa)}</dd></div>
+          <div><dt>Tarifa de envío</dt><dd><b>${sol(of.tarifa)}</b></dd></div>
           <div><dt>Precio total</dt><dd><b>${sol(of.total)}</b></dd></div>
           <div><dt>Tiempo estimado</dt><dd>${of.tiempo} min</dd></div>
           <div><dt>Pago</dt><dd>${esc(o.pago)}</dd></div>
         </dl>
-        <p class="m-text">${o.pago === "Saldo RAPIDIN" ? `Retendremos ${sol(of.total)} de tu saldo y se descontarán al confirmar la entrega.` : api.METODOS_DIRECTOS.includes(o.pago) ? `Después de aceptar verás el ${esc(o.pago)} de ${esc(firstName(u.nombre))} para pagarle directamente.` : `Pagarás ${sol(of.total)} en efectivo al recibir.`} Las demás ofertas se cerrarán.</p>
-        <div class="m-actions"><button class="btn ghost-dark" type="button" data-mclose>Volver</button><button class="btn teal" type="button" data-mact="ok">Aceptar oferta</button></div>`,
-        { ok: () => { if (run(() => api.acceptOffer(ctx.uid, o.id, of.id), `Aceptaste la oferta de ${firstName(u.nombre)}.`)) closeModal(); } });
+        ${billetera ? `<div class="f"><label for="acS">Usar saldo de mi billetera (S/) <span class="opt">· tienes ${sol(disp)}</span></label>
+          <div class="wallet-row"><input class="in" id="acS" inputmode="decimal" value="${inicial ? inicial.toFixed(2) : ""}" placeholder="0.00"><button class="btn small ghost-dark" type="button" data-mact="all">Usar todo</button></div></div>` : ""}
+        <p class="m-text" id="acTxt">${esc(texto(inicial))}</p>
+        <p class="hint-s">Al aprobar, las demás ofertas se cierran.</p>
+        <div class="m-actions"><button class="btn ghost-dark" type="button" data-mact="no">Rechazar tarifa</button><button class="btn teal" type="button" data-mact="ok">Aprobar y asignar</button></div>`,
+        {
+          input: (el, body) => { if (el.id === "acS") $("#acTxt", body).textContent = texto(Math.min(Math.max(0, num(el.value) || 0), of.total)); },
+          all: (x, body) => { const v = Math.min(disp, of.total); $("#acS", body).value = v.toFixed(2); $("#acTxt", body).textContent = texto(v); },
+          no: async () => { if (await run(() => api.rejectOffer(ctx.uid, o.id, of.id), "Rechazaste la tarifa. Seguimos buscando.")) closeModal(); },
+          ok: async () => {
+            const saldo = billetera ? num($("#acS").value || "0") : undefined;
+            if (await run(() => api.acceptOffer(ctx.uid, o.id, of.id, { saldo }), `Aprobaste la tarifa de ${firstName(u.nombre)}.`)) closeModal();
+          },
+        });
     },
+    verOrden(b, ctx) { const o = ctx.db.orders[ctx.state.id]; modal(`Tu orden ${o.codigo}`, `${itemsList(o)}<div style="margin-top:12px">${orderSummaryRows(o)}</div><div class="m-actions"><button class="btn" type="button" data-mclose>Cerrar</button></div>`); },
+    reject(b, ctx) { run(() => api.rejectOffer(ctx.uid, ctx.state.id, b.dataset.id), "Rechazaste la tarifa. Seguimos buscando."); },
+    reopen(b, ctx) { confirmModal("Pedir ofertas nuevas", "Se anula la tarifa que habías aprobado y los repartidores vuelven a proponer precio. Tendrás que aprobar una nueva.", "Pedir ofertas", () => run(() => api.reopenForOffers(ctx.uid, ctx.state.id), "Publicamos tu pedido otra vez.")); },
+    refund(b, ctx) { run(() => api.confirmRefund(ctx.uid, b.dataset.order, b.dataset.id), "Devolución registrada."); },
     paid(b, ctx) { run(() => api.markOrderPaid(ctx.uid, ctx.state.id), "Listo. Avisamos al repartidor para que confirme tu pago."); },
     cancel(b, ctx) {
       const o = ctx.db.orders[ctx.state.id];
       modal("Cancelar pedido", `<form data-mform="c" novalidate>
-        <p class="m-text">${o.estado === "esperando_local" ? `Avisaremos a ${esc(o.tienda.nombre)} para que no lo prepare. Si ya le pagaste, el local te devuelve el dinero por el mismo medio.` : o.courierId ? "El repartidor ya fue asignado. Le avisaremos que cancelaste." : "Se cerrarán las ofertas recibidas."}${o.pago === "Saldo RAPIDIN" && o.retencion ? " Liberaremos el monto retenido de tu saldo." : ""}</p>
+        <p class="m-text">${o.estado === "esperando_local" ? `Avisaremos a ${esc(o.tienda.nombre)} para que no lo prepare. Si ya le pagaste, el local te devuelve el dinero por el mismo medio.` : o.courierId ? "El repartidor ya fue asignado. Le avisaremos que cancelaste." : "Se cerrarán las ofertas recibidas."}${o.retencion ? " Liberaremos el monto retenido de tu saldo." : ""}</p>
         <div class="f"><label for="cMot">Motivo</label><select class="in" id="cMot" name="m"><option>Ya no lo necesito</option><option>Las ofertas son muy altas</option><option>Demora demasiado</option><option>Me equivoqué en los datos</option><option>Otro motivo</option></select></div>
         <div class="m-actions"><button class="btn ghost-dark" type="button" data-mclose>Volver</button><button class="btn danger" type="submit">Cancelar pedido</button></div></form>`,
-        { c: f => { if (run(() => api.cancelOrder(ctx.uid, o.id, f.m.value), "Pedido cancelado.")) closeModal(); } });
+        { c: async f => { if (await run(() => api.cancelOrder(ctx.uid, o.id, f.m.value), "Pedido cancelado.")) closeModal(); } });
     },
-    recv(b, ctx) { if (run(() => api.confirmDelivery(ctx.uid, ctx.state.id, true), "¡Gracias! Pedido cerrado.")) setTimeout(() => $("[data-act=rate]")?.click(), 400); },
+    async recv(b, ctx) { if (await run(() => api.confirmDelivery(ctx.uid, ctx.state.id, true), "¡Gracias! Pedido cerrado.")) setTimeout(() => $("[data-act=rate]")?.click(), 400); },
     notRecv(b, ctx) {
       modal("¿No recibiste tu pedido?", `<form data-mform="nr" novalidate><p class="m-text">Avisaremos al repartidor y un administrador revisará el caso. También puedes escribirle por el chat.</p>
         <div class="f"><label for="nrT">¿Qué pasó? <span class="opt">· opcional</span></label><textarea class="in" id="nrT" name="t" rows="2" maxlength="200" placeholder="Ej.: Nadie tocó la puerta, estoy en casa."></textarea></div>
         <div class="m-actions"><button class="btn ghost-dark" type="button" data-mclose>Volver</button><button class="btn danger" type="submit">No lo recibí</button></div></form>`,
-        { nr: f => { if (run(() => api.confirmDelivery(ctx.uid, ctx.state.id, false, f.t.value), "Lo revisaremos y te escribiremos.")) closeModal(); } });
+        { nr: async f => { if (await run(() => api.confirmDelivery(ctx.uid, ctx.state.id, false, f.t.value), "Lo revisaremos y te escribiremos.")) closeModal(); } });
     },
     rate(b, ctx) {
       const o = ctx.db.orders[ctx.state.id], local = o.tienda?.id && ctx.db.establishments[o.tienda.id];
@@ -769,7 +838,7 @@ function detail(ctx) {
   if (o.estado === "esperando_local") {
     main = `<section class="card">
       <div class="wait-local"><span class="radar"></span><div><h2 class="card-t">Esperando a ${esc(o.tienda.nombre)}</h2>
-      <p class="muted">Avisaste que pagaste <b>${sol(o.pagoLocal.monto)}</b> por ${esc(o.pagoLocal.metodo)}. El local está revisando tu pago. Cuando lo confirme, empieza a preparar tu pedido y buscamos repartidor.</p>
+      <p class="muted">Avisaste que pagaste <b>${sol(o.pagoLocal.monto)}</b> por ${esc(o.pagoLocal.metodo)}. El local está revisando tu pago. Cuando lo confirme, empieza a preparar tu pedido${o.recojo ? " y te avisamos para que pases a recogerlo." : " y buscamos repartidor."}</p>
       <p class="hint-s">Puedes cancelar mientras el local no acepte. Si ya pagaste y cancelas, el local te devuelve el dinero por el mismo medio.</p>
       ${store?.telefono ? contactButtons({ tel: store.telefono, wa: store.telefono, nombre: o.tienda.nombre }) : ""}</div></div>
     </section>`;
@@ -790,24 +859,37 @@ function detail(ctx) {
           <div class="or-side"><b class="price">${sol(of.total)}</b>
             <span class="meta">${o.gestionado ? "Solo envío · productos ya pagados" : o.modalidad === "catalogo" ? `Local ${sol(of.costoProductos)} + envío <b>${sol(of.tarifa)}</b>` : of.costoProductos ? `Productos ${sol(of.costoProductos)} + envío ${sol(of.tarifa)}` : `Envío ${sol(of.tarifa)}`}</span>
             <span class="meta">Vence en ${left(of.vence)}</span>
-            <button class="btn small teal" type="button" data-act="accept" data-id="${of.id}">Aceptar</button></div>
+            <div class="row-btns"><button class="link danger-t" type="button" data-act="reject" data-id="${of.id}">Rechazar</button><button class="btn small teal" type="button" data-act="accept" data-id="${of.id}">Ver y aprobar</button></div></div>
         </article>`;
       }).join("")}</div>` : `<div class="searching"><span class="radar"></span><div><b>Tu solicitud está publicada</b><p class="muted">Avisamos a los repartidores disponibles en Camaná. Las ofertas aparecerán aquí.</p></div></div>`}
+    </section>`;
+  } else if (o.recojo) {
+    main = `<section class="card"><h2 class="card-t">Recojo en el local</h2>
+      <div class="paybox"><small>Productos pagados a ${esc(o.tienda.nombre)}</small><b>${sol(o.pagoLocal.monto)} por ${esc(o.pagoLocal.metodo)}</b><small>${o.estado === "listo_recojo" ? "Muestra tu nombre o el código " + esc(o.codigo) + " al recoger." : o.estado === "entregado" ? "Pedido entregado. ¡Gracias!" : "Sin costo de envío. Te avisamos cuando esté listo."}</small></div>
+      ${store?.telefono ? contactButtons({ tel: store.telefono, wa: store.telefono, nombre: o.tienda.nombre }) : ""}</section>`;
+  } else if (o.estado === "buscando_reemplazo") {
+    main = `<section class="card">
+      <div class="searching"><span class="radar"></span><div><b>Buscando otro repartidor</b><p class="muted">Tu repartidor no puede continuar. Mantenemos la tarifa que aprobaste (envío ${sol(o.reemplazo?.tarifa)}, total ${sol(o.precioTotal)}) y no pagas dos veces.</p></div></div>
+      ${payBreakdown(o)}
+      <button class="link" type="button" data-act="reopen">¿Demora demasiado? Pedir ofertas nuevas</button>
     </section>`;
   } else if (o.courierId && o.estado !== "cancelado") {
     const cuentas = (cour?.cuentasCobro || []).filter(c => c.tipo === o.pago && c.verificada);
     let pago = "";
-    if (api.METODOS_DIRECTOS.includes(o.pago)) {
+    const resto = api.porCobrar(o), falta = api.faltaPagar(o);
+    if (o.pago !== "Saldo RAPIDIN" && !resto) pago = `<div class="paybox"><small>Saldo RAPIDIN</small><b>Tu saldo cubre todo el pedido</b><small>No le pagues nada más al repartidor.</small></div>`;
+    else if (api.METODOS_DIRECTOS.includes(o.pago)) {
       pago = `<div class="paybox">
         <small>Datos de cobro · visibles solo para ti y solo en este pedido</small>
         ${cuentas.length ? cuentas.map(c => `<div class="pb-acc">${payLogo(c.tipo)}<div><b>${esc(c.tipo)}: ${fmtPhone(c.numero)}</b><small>Titular: ${esc(c.titular)}</small></div><button class="btn small ghost-dark" type="button" data-act="copy" data-n="${esc(c.numero)}">Copiar</button></div>`).join("") : `<b>El repartidor no tiene ${esc(o.pago)} verificado. Escríbele por el chat para coordinar.</b>`}
-        <div class="pb-row">${payChip(o.estadoPago)}<b class="pb-total">${sol(o.precioTotal)}</b></div>
-        ${["pendiente", "en_revision"].includes(o.estadoPago) && o.estado !== "entregado" ? `<button class="btn paid-btn" type="button" data-act="paid">Ya pagué ${sol(o.precioTotal)}</button><small>Envía el monto por ${esc(o.pago)} y toca «Ya pagué». Sin captura ni código: ${esc(firstName(cu.nombre))} lo confirma.</small>` : ""}
+        <div class="pb-row">${payChip(o.estadoPago)}<b class="pb-total">${sol(falta || resto)}</b></div>
+        ${["pendiente", "en_revision"].includes(o.estadoPago) && o.estado !== "entregado" && falta ? `<button class="btn paid-btn" type="button" data-act="paid">Ya pagué ${sol(falta)}</button><small>Envía el monto por ${esc(o.pago)} y toca «Ya pagué». Sin captura ni código: ${esc(firstName(cu.nombre))} lo confirma.</small>` : ""}
         ${o.estadoPago === "marcado" ? `<small class="pos">Avisaste que pagaste. Esperando que ${esc(firstName(cu.nombre))} lo confirme.</small>` : ""}
         ${o.estadoPago === "en_revision" ? `<small>${esc(firstName(cu.nombre))} aún no ve tu pago. Revísalo y vuelve a tocar «Ya pagué», o escríbele por el chat.</small>` : ""}
       </div>`;
-    } else if (o.pago === "Efectivo") pago = `<div class="paybox"><small>Pago en efectivo</small><b>${o.estadoPago === "confirmado" ? `Pagaste ${sol(o.precioTotal)} en efectivo` : `Paga ${sol(o.precioTotal)} al recibir`}</b><div class="pb-row">${payChip(o.estadoPago)}</div></div>`;
+    } else if (o.pago === "Efectivo") pago = `<div class="paybox"><small>Pago en efectivo</small><b>${falta ? `Paga ${sol(falta)} al recibir` : `Pagaste ${sol(resto)} en efectivo`}</b><div class="pb-row">${payChip(o.estadoPago)}</div></div>`;
     else pago = `<div class="paybox"><small>Saldo RAPIDIN</small><b>${o.estadoPago === "confirmado" ? `${sol(o.precioTotal)} pagados con tu saldo` : `${sol(o.retencion || o.precioTotal)} retenidos de tu saldo`}</b><small>${o.estadoPago === "confirmado" ? "Pago completado." : "Se descuentan al confirmarse la entrega."}</small></div>`;
+    pago += payBreakdown(o);
     main = `${o.gestionado && o.estado !== "entregado" ? `<div class="banner ok">Productos pagados a ${esc(o.tienda.nombre)} (${sol(o.pagoLocal.monto)} por ${esc(o.pagoLocal.metodo)}). ${o.listoLocal ? "El local ya tiene listo tu pedido." : "El local está preparando tu pedido."} Al repartidor solo le pagas el envío.</div>` : ""}<section class="card">
       <h2 class="card-t">Tu repartidor</h2>
       ${courierMini(db, o.courierId)}
@@ -823,10 +905,13 @@ function detail(ctx) {
   <div class="det-head"><div><span class="muted">${o.codigo} · ${esc(api.MODALIDAD[o.modalidad])} · ${ago(o.creado)}</span><h2>${o.modalidad === "catalogo" ? `Tu pedido en ${esc(o.tienda.nombre)}` : esc(o.descripcion)}</h2></div>${chip(o.estado)}</div>
   <div class="grid-2">
     <div class="stack">
+      ${trackCard(o, db, { uid: ctx.uid })}
       ${confirmBox}
+      ${refundList(o, { label: "Ya me devolvieron" })}
       ${main}
       ${o.items ? `<section class="card"><h2 class="card-t">Productos</h2>${itemsList(o)}</section>` : ""}
       <section class="card"><h2 class="card-t">Detalle</h2>${orderSummaryRows(o)}</section>
+      <section class="card"><h2 class="card-t">Historial</h2>${timeline(o)}</section>
       <div class="row-btns">
         ${canCancel ? `<button class="btn small ghost-dark" type="button" data-act="cancel">Cancelar pedido</button>` : ""}
         ${o.estado !== "esperando_local" ? `<button class="btn small ghost-dark" type="button" data-act="report">Reportar un problema</button>` : ""}
@@ -834,9 +919,8 @@ function detail(ctx) {
       ${!canCancel && !["entregado", "cancelado"].includes(o.estado) ? `<p class="hint-s">${o.gestionado ? "El local ya aceptó tu pedido, por eso ya no se puede cancelar." : "El repartidor ya está en el local o con tu pedido, por eso ya no se puede cancelar."} Si hay un problema, repórtalo.</p>` : ""}
       ${o.reportes.filter(r => r.por === ctx.uid).map(r => `<div class="banner ${r.estado === "abierto" ? "warn" : "ok"}"><b>Tu reporte:</b> ${esc(r.texto)}${r.respuesta ? `<br><b>Respuesta:</b> ${esc(r.respuesta)}` : " · En revisión"}</div>`).join("")}
     </div>
-    <div class="stack">
+    <div class="stack det-map">
       <section class="card">${orderMap(o, db)}</section>
-      <section class="card"><h2 class="card-t">Estado</h2>${timeline(o)}</section>
     </div>
   </div>`;
 }
@@ -864,7 +948,7 @@ const billetera = {
   actions: { topup(b, ctx) { topupModal(ctx); } },
 };
 export function ledgerList(mov) {
-  const L = { recarga: "Recarga", reserva: "Reserva de comisión", liberacion: "Liberación", cobro_comision: "Comisión cobrada", pago_pedido: "Pago de pedido", retencion: "Retención", ajuste: "Ajuste", retiro: "Retiro" };
+  const L = { reembolso: "Reembolso", recarga: "Recarga", reserva: "Reserva de comisión", liberacion: "Liberación", cobro_comision: "Comisión cobrada", pago_pedido: "Pago de pedido", retencion: "Retención", ajuste: "Ajuste", retiro: "Retiro" };
   if (!mov.length) return `<p class="muted">Sin movimientos todavía.</p>`;
   return `<ul class="rows">${mov.map(l => `<li><div><b>${L[l.tipo] || l.tipo}</b><small>${esc(l.nota || "")} · ${ago(l.t)}</small></div><b class="${l.monto >= 0 ? "pos" : "neg"}">${l.monto >= 0 ? "+" : "−"}${sol(Math.abs(l.monto)).replace("S/ ", "S/ ")}</b></li>`).join("")}</ul>`;
 }

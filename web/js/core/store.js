@@ -74,6 +74,12 @@ export function tx(fn) {
   return result;
 }
 
+/** Operación crítica sobre un pedido: en Firebase es una transacción real (lee del servidor y falla si otro se adelantó).
+ *  «also»: otros pedidos que deben leerse en la misma transacción. Siempre devuelve una promesa. */
+export async function txOrder(orderId, fn, also = []) {
+  return IS_FB ? fbs.txOrder(orderId, fn, also) : tx(fn);
+}
+
 export function reset() { if (IS_FB) return; const db = seed(); writeRaw(db); emit(); }
 
 /* ---------- Firebase ---------- */

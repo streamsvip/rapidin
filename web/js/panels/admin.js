@@ -4,7 +4,7 @@ import { MAP, roadKm, isOpen, statusLabel, hoursLabel, ESPECIALIDADES, initialDa
 import { $, $$, esc, sol, fmtPhone, normPhone, fmtDate, run, modal, closeModal, confirmModal, num, chip, payChip, ago, empty, avatar, stars, shortName, waLink, telLink, imageField, bindImageFields, shrinkImage, IMG } from "../ui.js";
 import { locationField } from "../location.js";
 import { mapBox, createPicker } from "../map.js";
-import { timeline, orderMap, orderSummaryRows, courierMini, vehLabel, itemsList, catIcon, catOf, productThumb, storeLogo, coverStyle, ratingTag, tagsLine, espPicker, bindEspPicker } from "./common.js";
+import { timeline, orderMap, orderSummaryRows, courierMini, vehLabel, itemsList, catIcon, catOf, productThumb, storeLogo, coverStyle, ratingTag, tagsLine, espPicker, bindEspPicker, refundList } from "./common.js";
 
 const real = (db, id) => !db.users[id]?.bot;
 const counts = db => {
@@ -16,8 +16,8 @@ const counts = db => {
     wds: Object.values(db.withdrawals).filter(t => t.estado === "pendiente").length,
     rev: o.filter(x => x.estadoPago === "en_revision" || x.estado === "en_revision").length,
     reps: o.reduce((s, x) => s + (x.reportes || []).filter(r => r.estado === "abierto").length, 0),
-    act: o.filter(x => api.ACTIVE_STATES.includes(x.estado)).length,
-    open: o.filter(x => api.OPEN_STATES.includes(x.estado)).length,
+    act: o.filter(x => [...api.ACTIVE_STATES, ...api.RECOJO_STATES].includes(x.estado)).length,
+    open: o.filter(x => api.SEARCHING_STATES.includes(x.estado)).length,
   };
 };
 const userName = (db, id) => esc(db.users[id]?.nombre || "—");
@@ -75,7 +75,7 @@ const resumen = {
         c.reps && [`${c.reps} reclamo${c.reps > 1 ? "s" : ""} abierto${c.reps > 1 ? "s" : ""}`, "#admin-reclamos"],
       ].filter(Boolean);
       const recent = Object.values(db.orders).sort((a, b) => b.actualizado - a.actualizado).slice(0, 8);
-      const byState = {}; Object.values(db.orders).forEach(o => { const k = api.OPEN_STATES.includes(o.estado) ? "Abiertos" : api.ACTIVE_STATES.includes(o.estado) ? "En curso" : o.estado === "entregado" ? "Entregados" : "Cancelados"; byState[k] = (byState[k] || 0) + 1; });
+      const byState = {}; Object.values(db.orders).forEach(o => { const k = api.SEARCHING_STATES.includes(o.estado) ? "Abiertos" : [...api.ACTIVE_STATES, ...api.RECOJO_STATES].includes(o.estado) ? "En curso" : o.estado === "entregado" ? "Entregados" : "Cancelados"; byState[k] = (byState[k] || 0) + 1; });
       const max = Math.max(1, ...Object.values(byState));
       return `<div class="kpis four">
         <div class="kpi"><small>Pedidos en curso</small><b>${c.act}</b><span class="muted">${c.open} buscando repartidor</span></div>
@@ -112,7 +112,7 @@ const pedidos = {
       ${ctx.live("ped", () => {
         const db = ctx.db, q = (ctx.state.q || "").toLowerCase();
         const list = Object.values(db.orders).filter(o =>
-          (f === "todos" || (f === "abiertos" && api.OPEN_STATES.includes(o.estado)) || (f === "curso" && api.ACTIVE_STATES.includes(o.estado)) || (f === "entregados" && o.estado === "entregado") || (f === "cancelados" && o.estado === "cancelado") || (f === "revision" && o.estadoPago === "en_revision"))
+          (f === "todos" || (f === "abiertos" && api.SEARCHING_STATES.includes(o.estado)) || (f === "curso" && [...api.ACTIVE_STATES, ...api.RECOJO_STATES].includes(o.estado)) || (f === "entregados" && o.estado === "entregado") || (f === "cancelados" && o.estado === "cancelado") || (f === "revision" && o.estadoPago === "en_revision"))
           && (!q || o.codigo.toLowerCase().includes(q) || (db.users[o.clienteId]?.nombre || "").toLowerCase().includes(q))).sort((a, b) => b.creado - a.creado);
         return `<section class="card">${ordersTable(db, list)}</section>`;
       })}`;
@@ -134,10 +134,20 @@ const pedido = {
       modal(`Cancelar ${o.codigo}`, `<form data-mform="c" novalidate><p class="m-text">Se liberan todas las reservas de comisión y cualquier saldo retenido del cliente. Queda registrado en auditoría.</p>
         <div class="f"><label for="acM">Motivo</label><input class="in" id="acM" name="m" placeholder="Ej.: Cliente no responde, repartidor con incidente"></div>
         <div class="m-actions"><button class="btn ghost-dark" type="button" data-mclose>Volver</button><button class="btn danger" type="submit">Cancelar pedido</button></div></form>`,
-        { c: f => { if (!f.m.value.trim()) return; if (run(() => api.cancelOrder(ctx.uid, o.id, f.m.value.trim()), "Pedido cancelado.")) closeModal(); } });
+        { c: async f => { if (!f.m.value.trim()) return; if (await run(() => api.cancelOrder(ctx.uid, o.id, f.m.value.trim()), "Pedido cancelado.")) closeModal(); } });
     },
     pay(b, ctx) { run(() => api.resolvePayment(ctx.uid, ctx.state.id, b.dataset.d), "Pago resuelto."); },
     delivOk(b, ctx) { run(() => api.resolveDelivery(ctx.uid, ctx.state.id, true), "Entrega confirmada. Se cobró la comisión."); },
+    refund(b, ctx) { confirmModal("Confirmar devolución", "Márcalo solo si verificaste que el dinero volvió al cliente (o que nunca se recibió).", "Verificado", () => run(() => api.confirmRefund(ctx.uid, b.dataset.order, b.dataset.id), "Devolución registrada.")); },
+    swap(b, ctx) {
+      const o = ctx.db.orders[ctx.state.id], pagado = api.pagoEntregado(o);
+      modal(`Cambiar repartidor · ${o.codigo}`, `<form data-mform="sw" novalidate>
+        <p class="m-text">Se libera al repartidor actual sin cobrarle comisión y se busca otro con la misma tarifa.</p>
+        <div class="f"><label for="swM">Motivo</label><input class="in" id="swM" name="m" maxlength="200"></div>
+        ${pagado ? `<label class="check"><input type="checkbox" name="dev"> <span>Verifiqué que el repartidor devolvió el dinero al cliente.</span></label>` : ""}
+        <div class="m-actions"><button class="btn ghost-dark" type="button" data-mclose>Volver</button><button class="btn danger" type="submit">Cambiar repartidor</button></div></form>`,
+        { sw: async f => { if (await run(() => api.adminReleaseCourier(ctx.uid, o.id, f.m.value, { devuelto: !!f.dev?.checked }), "Buscando reemplazo.")) closeModal(); } });
+    },
     delivNo(b, ctx) { confirmModal("Cancelar pedido", "El pedido se cancela y no se cobra comisión al repartidor. ¿Continuar?", "Sí, cancelar", () => run(() => api.resolveDelivery(ctx.uid, ctx.state.id, false), "Pedido cancelado.")); },
     reply(b, ctx) { replyModal(ctx, ctx.state.id, b.dataset.r); },
   },
@@ -145,7 +155,7 @@ const pedido = {
 function adminOrder(ctx) {
   const db = ctx.db, o = db.orders[ctx.state.id]; if (!o) return "";
   const offers = Object.values(o.offers).sort((a, b) => a.creado - b.creado);
-  const L = { activa: ["Activa", "warn"], aceptada: ["Aceptada", "ok"], rechazada: ["No elegida", "muted"], vencida: ["Vencida", "muted"], retirada: ["Retirada", "muted"] };
+  const L = { activa: ["Activa", "warn"], aceptada: ["Aceptada", "ok"], rechazada: ["No elegida", "muted"], vencida: ["Vencida", "muted"], retirada: ["Retirada", "muted"], reemplazada: ["Reemplazada", "muted"] };
   return `<div class="det-head"><div><span class="muted">${o.codigo} · ${api.MODALIDAD[o.modalidad]} · creado ${ago(o.creado)}</span><h2>${o.modalidad === "catalogo" ? `Pedido del Market · ${esc(o.tienda.nombre)}` : esc(o.descripcion)}</h2></div><div class="row-btns">${chip(o.estado)}${payChip(o.estadoPago)}</div></div>
   <div class="grid-2">
     <div class="stack">
@@ -160,6 +170,10 @@ function adminOrder(ctx) {
       ${o.items ? `<section class="card"><h2 class="card-t">Productos</h2>${itemsList(o)}</section>` : ""}
       <section class="card"><h2 class="card-t">Detalle</h2>${orderSummaryRows(o)}${o.comision != null ? `<p class="hint-s" style="margin-top:10px">Comisión de la plataforma: ${sol(o.comision)} (${o.estado === "entregado" ? "cobrada" : o.estado === "cancelado" ? "liberada" : "reservada"}).</p>` : ""}${o.evidencia ? `<p class="hint-s">Evidencia de entrega: ${esc(o.evidencia)}</p>` : ""}</section>
       ${(o.reportes || []).length ? `<section class="card"><h2 class="card-t">Reclamos</h2><ul class="rows">${o.reportes.map(r => `<li><div><b>${userName(db, r.por)}</b><small>${esc(r.texto)}</small>${r.respuesta ? `<small>Respuesta: ${esc(r.respuesta)}</small>` : ""}</div>${r.estado === "abierto" ? `<button class="btn small" type="button" data-act="reply" data-r="${r.id}">Responder</button>` : `<span class="chip ok">Resuelto</span>`}</li>`).join("")}</ul></section>` : ""}
+      ${refundList(o, { label: "Marcar como devuelto" })}
+      ${(o.asignaciones || []).length ? `<section class="card"><h2 class="card-t">Historial de asignaciones</h2><ul class="rows">${o.asignaciones.map(x => `<li><div><b>${userName(db, x.courierId)}</b><small>${fmtDate(x.desde)}${x.hasta ? ` → ${fmtDate(x.hasta)} · ${esc(x.motivo || "")}` : " · actual"}</small></div><b>${sol(x.tarifa)}</b></li>`).join("")}</ul></section>` : ""}
+      ${(o.pagos || []).length ? `<section class="card"><h2 class="card-t">Movimientos de dinero</h2><ul class="rows">${o.pagos.map(x => `<li><div><b>${esc(x.tipo.replace(/_/g, " "))}</b><small>${esc(x.metodo)} · ${fmtDate(x.t)}</small></div><b>${sol(x.monto)}</b></li>`).join("")}</ul></section>` : ""}
+      ${o.courierId && api.REASIGNABLE.includes(o.estado) ? `<div class="row-btns"><button class="btn small ghost-dark" type="button" data-act="swap">Cambiar repartidor</button></div>` : ""}
       ${!["entregado", "cancelado"].includes(o.estado) ? `<div class="row-btns"><button class="btn small danger" type="button" data-act="cancel">Cancelar pedido</button></div>` : ""}
     </div>
     <div class="stack"><section class="card">${orderMap(o, db)}</section><section class="card"><h2 class="card-t">Historial de estados</h2>${timeline(o)}</section></div>

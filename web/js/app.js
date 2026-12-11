@@ -5,8 +5,8 @@
 import * as S from "./core/store.js";
 import * as api from "./core/api.js";
 import { getTheme, setTheme, toggleTheme, applyTheme } from "./theme.js";
-import { $, $$, esc, toast, initModal, closeModal, firstName, timeAgo, fmtLeft, secondsLeft, avatar, confirmModal, fixBrokenLogos, setPhotoResolver } from "./ui.js";
-import { drawMapsIn, initMaps } from "./map.js";
+import { $, $$, esc, toast, initModal, closeModal, firstName, timeAgo, fmtLeft, secondsLeft, avatar, confirmModal, fixBrokenLogos, setPhotoResolver, actedRecently } from "./ui.js";
+import { drawMapsIn, initMaps, latLngToPos, inZone } from "./map.js";
 import { CONFIG } from "./config.js";
 import { initAuth, openAuth, getSessionUid, setSessionUid, closeAuth } from "./auth.js";
 import cliente from "./panels/cliente.js";
@@ -304,6 +304,30 @@ function fixConfigOnce() {
   if (db.config.cfgSaldo >= 2) return;
   try { api.updatePlatformConfig(app.uid, { saldoClienteHabilitado: true, retirosHabilitados: true, cfgSaldo: 2 }); } catch (e) { cfgFixed = false; }
 }
+/* Aviso emergente cuando llega una notificación nueva (cada una se muestra una sola vez). */
+const avisados = new Set();
+let avisosDe = null, avisosDesde = 0;
+function toastNuevas() {
+  if (avisosDe !== app.uid) { avisosDe = app.uid; avisosDesde = Date.now(); avisados.clear(); }
+  const nuevas = notifList(app.db, app.user).filter(n => !n.leida && n.t > avisosDesde && !avisados.has(n.id));
+  nuevas.forEach(n => avisados.add(n.id));
+  if (!actedRecently()) nuevas.slice(0, 2).forEach(n => toast(n.texto));
+}
+/* Mientras el repartidor tiene una entrega en curso, comparte su ubicación (cada 15 s) para el mapa del cliente. */
+let gpsId = null, gpsLast = 0;
+const entregasActivas = () => (app.user?.roles.repartidor === "aprobado" ? Object.values(app.db.orders).filter(o => o.courierId === app.uid && api.ACTIVE_STATES.includes(o.estado)) : []);
+function syncGps() {
+  if (!navigator.geolocation) return;
+  if (!app.uid || !entregasActivas().length) { if (gpsId != null) navigator.geolocation.clearWatch(gpsId); gpsId = null; return; }
+  if (gpsId != null) return;
+  gpsId = navigator.geolocation.watchPosition(g => {
+    if (Date.now() - gpsLast < 15000 || !app.uid) return;
+    const pos = latLngToPos({ lat: g.coords.latitude, lng: g.coords.longitude });
+    if (!inZone(pos)) return;
+    gpsLast = Date.now();
+    entregasActivas().forEach(o => api.updateTracking(app.uid, o.id, pos));
+  }, () => { /* sin permiso: el mapa muestra el último punto conocido */ }, { enableHighAccuracy: true, maximumAge: 10000 });
+}
 function onData() {
   cancelAnimationFrame(raf);
   raf = requestAnimationFrame(() => {
@@ -318,6 +342,7 @@ function onData() {
     const P = app.panel, want = P?.resolve?.(app.viewId, app.user, app.db);
     if (want && want !== app.viewId) { location.hash = `#${P.id}-${want}`; return; }
     fixConfigOnce();
+    toastNuevas();
     refreshChrome();
     refreshLive();
     tickCountdowns();
@@ -403,7 +428,8 @@ function openNotif(id) {
   if (!o) return;
   if (o.clienteId === app.uid && app.user.roles.cliente) ctx.go("#cliente-pedido", { id: o.id });
   else if (o.courierId === app.uid) ctx.go("#repartidor-entrega", { id: o.id });
-  else if (app.user.roles.repartidor === "aprobado" && api.OPEN_STATES.includes(o.estado)) ctx.go("#repartidor-disponibles", { focus: o.id });
+  else if (app.user.negocioId && o.tiendaId === app.user.negocioId) ctx.go("#negocio-pedidos");
+  else if (app.user.roles.repartidor === "aprobado" && api.SEARCHING_STATES.includes(o.estado)) ctx.go("#repartidor-disponibles", { focus: o.id });
   else if (app.user.roles.admin) ctx.go("#admin-pedido", { id: o.id });
 }
 
@@ -449,7 +475,7 @@ export async function initApp() {
   S.subscribe(onData);
   window.addEventListener("hashchange", () => { closeModal(); document.body.classList.remove("chat-on", "sheet-on"); $("#catSheet")?.remove(); route(); });
   window.addEventListener("resize", () => { const c = $("#appContent"); if (c) drawMapsIn(c); });
-  setInterval(() => { tickCountdowns(); try { api.runScheduled(app.uid); } catch (e) { /* reintenta en el próximo segundo */ } }, 1000);
+  setInterval(() => { tickCountdowns(); syncGps(); try { api.runScheduled(app.uid); } catch (e) { /* reintenta en el próximo segundo */ } }, 1000);
   // Google Maps se activa solo si hay API key en config.js; si falla, sigue el mapa referencial.
   initMaps(CONFIG, () => { if (document.body.classList.contains("in-app")) render(); });
   updateLandingNav();

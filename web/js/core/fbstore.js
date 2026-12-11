@@ -151,6 +151,8 @@ function roleSubs() {
     if (meDoc?.roles?.repartidor === "aprobado") {
       want.set("r:mine", [FS.query(C("orders"), W("courierId", me)), "orders"]);
       want.set("r:open", [FS.query(C("orders"), FS.where("estado", "in", OPEN)), "orders"]);
+      // Consulta aparte: si las reglas publicadas aún no la permiten, no afecta a los pedidos normales.
+      want.set("r:swap", [FS.query(C("orders"), W("estado", "buscando_reemplazo")), "orders"]);
       want.set("r:prov", [C("proveedores"), "proveedores"]);
       want.set("r:prec", [C("preciosRef"), "preciosRef"]);
     }
@@ -236,10 +238,16 @@ export function derive(d) {
       } else if (ACTIVE.includes(o.estado)) w(o.courierId).reservado += o.comision;
     }
     if (OPEN.includes(o.estado)) Object.values(o.offers || {}).forEach(of => { if (of.estado === "activa") w(of.courierId).reservado += of.comision || 0; });
-    if (o.pago === "Saldo RAPIDIN") {
-      if (o.saldoPagado) { w(o.clienteId).saldo -= o.saldoPagado; if (o.courierId) w(o.courierId).ganancias += o.saldoPagado; synth.push({ id: `pay_${o.id}`, uid: o.clienteId, tipo: "pago_pedido", monto: -o.saldoPagado, ref: o.id, t: o.actualizado, nota: `Pago del pedido ${o.codigo}` }); }
-      else if (o.retencion && o.estado !== "cancelado") w(o.clienteId).retenido += o.retencion;
+    // Saldo usado en el pedido (pago completo o combinado con efectivo/Yape/Plin/Lemon).
+    if (o.saldoPagado) {
+      w(o.clienteId).saldo -= o.saldoPagado; if (o.courierId) w(o.courierId).ganancias += o.saldoPagado;
+      synth.push({ id: `pay_${o.id}`, uid: o.clienteId, tipo: "pago_pedido", monto: -o.saldoPagado, ref: o.id, t: o.actualizado, nota: `Pago del pedido ${o.codigo}` });
+      if (o.saldoReembolsado) {
+        w(o.clienteId).saldo += o.saldoReembolsado; if (o.courierId) w(o.courierId).ganancias -= o.saldoReembolsado;
+        synth.push({ id: `refund_${o.id}`, uid: o.clienteId, tipo: "reembolso", monto: o.saldoReembolsado, ref: o.id, t: o.actualizado, nota: `Reembolso · ${o.codigo}` });
+      }
     }
+    if (o.retencion && o.estado !== "cancelado") w(o.clienteId).retenido += o.retencion;
   });
   Object.values(W).forEach(x => Object.keys(x).forEach(k => (x[k] = r2(x[k]))));
   Object.keys(d.users || {}).forEach(id => w(id));
@@ -319,19 +327,39 @@ function docDiff(ops, coll, bMap, aMap, forceSet = false) {
 }
 const DEL = { __delete: true };
 
+/** Aplica una operación de la diferencia sobre un lote o una transacción. */
+function apply(w, op) {
+  const ref = FS.doc(fdb, ...op.path);
+  if (op.t === "set") w.set(ref, clone(op.data), op.merge ? { merge: true } : {});
+  else if (op.t === "delete") w.delete(ref);
+  else {
+    const args = [];
+    op.fields.forEach(([p, v]) => { args.push(new FS.FieldPath(...p), v === DEL ? FS.deleteField() : v && v.__union ? FS.arrayUnion(...clone(v.__union)) : clone(v)); });
+    w.update(ref, ...args);
+  }
+}
+/** Transacción real: lee los pedidos del servidor, valida sobre esos datos y guarda. Si otro cambió el pedido, se reintenta. */
+export async function txOrder(orderId, fn, also = []) {
+  const ids = [...new Set([orderId, ...also])];
+  let result, after;
+  await FS.runTransaction(fdb, async t => {
+    const snaps = await Promise.all(ids.map(id => t.get(FS.doc(fdb, "orders", id))));
+    const before = clone(db);
+    snaps.forEach((s, i) => { if (s.exists()) before.orders[ids[i]] = { ...s.data(), id: ids[i] }; else delete before.orders[ids[i]]; });
+    derive(before);
+    after = clone(before);
+    result = fn(after);
+    derive(after);
+    diff(before, after).forEach(op => apply(t, op));
+  });
+  if (after.orders[orderId]) { db.orders[orderId] = after.orders[orderId]; derive(db); hooks.emit(); }
+  return result;
+}
+
 async function commit(ops) {
   for (let i = 0; i < ops.length; i += 450) {
     const batch = FS.writeBatch(fdb);
-    ops.slice(i, i + 450).forEach(op => {
-      const ref = FS.doc(fdb, ...op.path);
-      if (op.t === "set") batch.set(ref, clone(op.data), op.merge ? { merge: true } : {});
-      else if (op.t === "delete") batch.delete(ref);
-      else {
-        const args = [];
-        op.fields.forEach(([p, v]) => { args.push(new FS.FieldPath(...p), v === DEL ? FS.deleteField() : v && v.__union ? FS.arrayUnion(...clone(v.__union)) : clone(v)); });
-        batch.update(ref, ...args);
-      }
-    });
+    ops.slice(i, i + 450).forEach(op => apply(batch, op));
     await batch.commit();
   }
 }

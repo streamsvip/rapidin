@@ -119,7 +119,7 @@ function marker(g, x, y, m) {
   }
   if (m.label) {
     g.font = "600 11px Onest, system-ui, sans-serif";
-    const tw = g.measureText(m.label).width + 12, ty = m.type === "entrega" ? y - 44 : m.type === "repartidor" ? y - 62 : y - 28;
+    const tw = g.measureText(m.label).width + 12, ty = m.type === "entrega" ? y - 44 : m.type === "repartidor" ? y - 62 : m.type === "tienda" ? y + 16 : y - 28;
     g.fillStyle = "rgba(16,28,44,.85)"; roundRect(g, x - tw / 2, ty, tw, 18, 6); g.fill();
     g.fillStyle = C.blanco; g.textAlign = "center"; g.fillText(m.label, x, ty + 13); g.textAlign = "left";
   }

@@ -5,7 +5,7 @@
    las reglas del documento maestro, y se ejecutan dentro de
    tx(), que hace de transacción de Firestore.
    ========================================================= */
-import { tx, load, now, uid, roadKm, distKm, MAP, isOpen, statusLabel, ESPECIALIDADES, limaNow } from "./store.js";
+import { tx, txOrder, load, now, uid, roadKm, distKm, MAP, isOpen, statusLabel, ESPECIALIDADES, limaNow } from "./store.js";
 
 export class ApiError extends Error {}
 const fail = msg => { throw new ApiError(msg); };
@@ -14,14 +14,16 @@ const r2 = n => Math.round(n * 100) / 100;
 
 /* ---------- Estados del pedido ---------- */
 export const ESTADOS = [
-  "solicitado", "esperando_local", "buscando_repartidor", "ofertas_recibidas", "oferta_aceptada", "repartidor_asignado",
+  "solicitado", "esperando_local", "preparando", "listo_recojo", "buscando_repartidor", "ofertas_recibidas", "oferta_aceptada", "repartidor_asignado",
   "camino_a_recogida", "en_establecimiento", "pedido_recogido", "camino_a_entrega", "repartidor_cerca", "por_confirmar", "entregado",
 ];
 export const ESTADO_LABEL = {
   solicitado: "Solicitado", esperando_local: "Esperando al local", buscando_repartidor: "Buscando repartidor", ofertas_recibidas: "Ofertas recibidas",
+  preparando: "Preparando tu pedido", listo_recojo: "Listo para recoger",
   oferta_aceptada: "Oferta aceptada", repartidor_asignado: "Repartidor asignado", camino_a_recogida: "Camino a recogida",
   en_establecimiento: "En el establecimiento", pedido_recogido: "Pedido recogido", camino_a_entrega: "Camino a entrega",
   repartidor_cerca: "Repartidor cerca", por_confirmar: "Entregado · por confirmar", entregado: "Entregado", cancelado: "Cancelado", en_revision: "En revisión",
+  buscando_reemplazo: "Buscando reemplazo",
 };
 export const PAGO_LABEL = { pendiente: "Pago pendiente", marcado: "Cliente marcó «ya pagué»", confirmado: "Pago confirmado", en_revision: "Pago en revisión", retenido: "Monto retenido del saldo" };
 const NEXT_BY_COURIER = {
@@ -31,12 +33,60 @@ const NEXT_BY_COURIER = {
 export const OPEN_STATES = ["buscando_repartidor", "ofertas_recibidas"];
 export const ACTIVE_STATES = ["oferta_aceptada", "repartidor_asignado", "camino_a_recogida", "en_establecimiento", "pedido_recogido", "camino_a_entrega", "repartidor_cerca"];
 export const nextStateFor = estado => NEXT_BY_COURIER[estado] || null;
+/** Estados en los que un repartidor puede tomar el servicio (por oferta o como reemplazo). */
+/** Pedidos con «Recojo en local»: el cliente va al local, no hay repartidor. */
+export const RECOJO_STATES = ["preparando", "listo_recojo"];
+export const SEARCHING_STATES = [...OPEN_STATES, "buscando_reemplazo"];
+/** Solo se puede cambiar de repartidor antes de que el pedido salga del local. */
+export const REASIGNABLE = ["oferta_aceptada", "repartidor_asignado", "camino_a_recogida", "en_establecimiento"];
+
+/* ---------- Estado del reparto: se calcula a partir del pedido, no se guarda aparte ---------- */
+const REPARTO = {
+  esperando_local: "sin_repartidor", preparando: "recojo_preparando", listo_recojo: "recojo_listo", buscando_repartidor: "buscando_repartidor", ofertas_recibidas: "pendiente_aprobacion_cliente",
+  oferta_aceptada: "repartidor_confirmado", repartidor_asignado: "repartidor_confirmado", camino_a_recogida: "en_camino_al_local",
+  en_establecimiento: "en_el_local", pedido_recogido: "pedido_recogido", camino_a_entrega: "en_camino_entrega", repartidor_cerca: "en_camino_entrega",
+  por_confirmar: "por_confirmar", en_revision: "por_confirmar", entregado: "entregado", buscando_reemplazo: "buscando_reemplazo", cancelado: "cancelado",
+};
+export const REPARTO_LABEL = {
+  recojo_preparando: "Recojo en local · preparando", recojo_listo: "Recojo en local · listo para recoger",
+  sin_repartidor: "Sin repartidor", buscando_repartidor: "Solicitud enviada a repartidores", pendiente_aprobacion_cliente: "Tarifa pendiente de aprobación del cliente",
+  repartidor_confirmado: "Repartidor confirmado", en_camino_al_local: "Repartidor en camino al local", en_el_local: "Repartidor en el local", pedido_recogido: "Pedido recogido",
+  en_camino_entrega: "Pedido en camino", por_confirmar: "Entregado, por confirmar", entregado: "Pedido entregado", buscando_reemplazo: "Buscando reemplazo", cancelado: "Cancelado",
+};
+export const estadoReparto = o => REPARTO[o.estado] || "sin_repartidor";
+
+/* ---------- Pagos: saldo RAPIDIN + medio externo ---------- */
+const money = n => Math.round((+n || 0) * 100) / 100;
+export const usaSaldo = o => o.pago === "Saldo RAPIDIN" || o.saldoUsar > 0;
+/** Saldo del cliente que cubre este pedido (retenido o ya descontado). */
+export const saldoAplicado = o => money((o.retencion || 0) + (o.saldoPagado || 0) - (o.saldoReembolsado || 0));
+/** Parte que se paga fuera de la billetera (efectivo, Yape, Plin o Lemon). */
+export const porCobrar = o => (o.precioTotal == null || o.pago === "Saldo RAPIDIN" ? 0 : money(Math.max(0, o.precioTotal - saldoAplicado(o))));
+/** Importe externo que el repartidor ya confirmó haber recibido. */
+export const cobradoExterno = o => (o.pago === "Saldo RAPIDIN" ? 0 : o.cobrado ?? (o.estadoPago === "confirmado" ? porCobrar(o) : 0));
+export const faltaPagar = o => money(Math.max(0, porCobrar(o) - cobradoExterno(o)));
+export const RESUMEN_PAGO_LABEL = {
+  pendiente: "Pago pendiente", parcial: "Pago parcial", cubierto: "Cubierto con tu saldo", verificacion: "Pendiente de verificación", rechazado: "Pago no recibido",
+  completado: "Pago completado", reembolso_pendiente: "Reembolso pendiente", reembolsado: "Pago reembolsado", anulado: "Sin cobro",
+};
+export function resumenPago(o) {
+  const saldo = saldoAplicado(o), externo = porCobrar(o), cobrado = cobradoExterno(o), falta = faltaPagar(o);
+  let estado;
+  if (o.estado === "cancelado") {
+    const r = o.reembolsos || [];
+    estado = r.some(x => x.estado !== "devuelto") ? "reembolso_pendiente" : r.length || o.saldoReembolsado ? "reembolsado" : "anulado";
+  } else if (o.estadoPago === "marcado") estado = "verificacion";
+  else if (o.estadoPago === "en_revision") estado = "rechazado";
+  else if (o.precioTotal != null && !falta) estado = o.retencion ? "cubierto" : "completado";
+  else estado = saldo > 0 || cobrado > 0 ? "parcial" : "pendiente";
+  return { total: o.precioTotal, saldo, externo, cobrado, falta, metodo: o.pago, estado };
+}
 /** Pedido del Market a un local con panel propio: el cliente paga los productos al local y el local lo acepta. */
 export const isStoreOrder = o => !!o?.gestionado;
 /** Hasta cuándo puede cancelar el cliente:
  *  · Pedido a un local con panel: solo mientras el local no lo acepte.
  *  · Compra libre o local sin panel: hasta que el repartidor llegue al local (después ya está comprando o esperando el pedido). */
-export const CANCEL_HASTA = ["buscando_repartidor", "ofertas_recibidas", "oferta_aceptada", "repartidor_asignado", "camino_a_recogida"];
+export const CANCEL_HASTA = ["buscando_repartidor", "ofertas_recibidas", "oferta_aceptada", "repartidor_asignado", "camino_a_recogida", "buscando_reemplazo"];
 export const canClientCancel = o => o.gestionado ? o.estado === "esperando_local" : CANCEL_HASTA.includes(o.estado);
 export const MOTIVOS_REPORTE = {
   cliente: ["No llegó o llegó muy tarde", "Pedido incompleto o en mal estado", "Cobro incorrecto", "Trato inadecuado", "Otro"],
@@ -79,6 +129,18 @@ export function notify(db, to, texto, orderId = null, key = null) {
 }
 function event(db, o, estado, por, nota) { o.events.push({ t: now(), estado, por, nota }); o.actualizado = now(); }
 const name = (db, id) => db.users[id]?.nombre || "Usuario";
+function notifyStore(db, o, texto, key) { const owner = storeOwnerOf(db, o); if (owner && o.gestionado) notify(db, owner, texto, o.id, key); }
+/** Historial de movimientos de dinero del pedido. La clave impide registrar dos veces la misma operación. */
+function registrarPago(o, p) {
+  if ((o.pagos || []).some(x => x.key === p.key)) return false;
+  o.pagos = [...(o.pagos || []), { id: uid("pg"), t: now(), ...p, monto: r2(p.monto) }];
+  return true;
+}
+function addRefund(o, r) {
+  if ((o.reembolsos || []).some(x => x.key === r.key)) return;
+  o.reembolsos = [...(o.reembolsos || []), { id: uid("rb"), t: now(), ...r, monto: r2(r.monto) }];
+}
+const intento = o => (o.asignaciones || []).length;
 const first = (db, id) => name(db, id).split(" ")[0];
 
 /** Compra libre: porcentaje del TOTAL de la oferta, con mínimo y máximo.
@@ -104,20 +166,69 @@ function releaseOffer(db, o, of, motivo) {
   of.reservaActiva = false;
   ledger(db, { uid: of.courierId, tipo: "liberacion", monto: of.comision, ref: o.id, key: `release:${of.id}`, nota: `Reserva liberada (${motivo}) · ${o.codigo}` });
 }
-function releaseClientHold(db, o) {
-  if (o.pago !== "Saldo RAPIDIN" || !o.retencion) return;
-  const w = wallet(db, o.clienteId);
-  w.retenido = r2(Math.max(0, w.retenido - o.retencion));
-  ledger(db, { uid: o.clienteId, tipo: "liberacion", monto: o.retencion, ref: o.id, key: `hold-release:${o.id}`, nota: `Retención liberada · ${o.codigo}` });
-  o.retencion = 0;
+/** Retiene del saldo del cliente hasta dejar «monto» retenido en este pedido (sube o baja la retención). */
+function holdSaldo(db, o, monto) {
+  const w = wallet(db, o.clienteId), antes = o.retencion || 0, delta = r2(monto - antes);
+  if (!delta) return;
+  ok(delta < 0 || saldoDisponible(w) >= delta, `Tu saldo disponible (S/ ${saldoDisponible(w).toFixed(2)}) no alcanza. Ajusta cuánto usar de tu billetera.`);
+  w.retenido = r2(w.retenido + delta); o.retencion = r2(monto);
+  const key = `hold:${o.id}:${(o.pagos || []).length}`;
+  registrarPago(o, { tipo: delta > 0 ? "retencion" : "liberacion", metodo: "Saldo RAPIDIN", monto: Math.abs(delta), por: o.clienteId, key });
+  ledger(db, { uid: o.clienteId, tipo: delta > 0 ? "retencion" : "liberacion", monto: -delta, ref: o.id, key, nota: `${delta > 0 ? "Monto retenido" : "Retención liberada"} · ${o.codigo}` });
 }
+function releaseClientHold(db, o) { if (o.retencion) holdSaldo(db, o, 0); }
 function settleSaldo(db, o) {
-  if (o.pago !== "Saldo RAPIDIN" || !o.retencion) return;
-  const wc = wallet(db, o.clienteId), wr = wallet(db, o.courierId), m = o.retencion;
+  if (!o.retencion) return;
+  const wc = wallet(db, o.clienteId), wr = wallet(db, o.courierId), m = o.retencion, key = `${o.id}:${(o.pagos || []).length}`;
   wc.retenido = r2(wc.retenido - m); wc.saldo = r2(wc.saldo - m); wr.ganancias = r2(wr.ganancias + m);
-  ledger(db, { uid: o.clienteId, tipo: "pago_pedido", monto: -m, ref: o.id, key: `pay-out:${o.id}`, nota: `Pago del pedido ${o.codigo}` });
-  ledger(db, { uid: o.courierId, tipo: "pago_pedido", monto: m, ref: o.id, key: `pay-in:${o.id}`, nota: `Cobro con saldo · ${o.codigo}` });
-  o.saldoPagado = m; o.retencion = 0; o.estadoPago = "confirmado";
+  ledger(db, { uid: o.clienteId, tipo: "pago_pedido", monto: -m, ref: o.id, key: `pay-out:${key}`, nota: `Pago del pedido ${o.codigo}` });
+  ledger(db, { uid: o.courierId, tipo: "pago_pedido", monto: m, ref: o.id, key: `pay-in:${key}`, nota: `Cobro con saldo · ${o.codigo}` });
+  o.saldoPagado = r2((o.saldoPagado || 0) + m); o.retencion = 0;
+  registrarPago(o, { tipo: "cobro_saldo", metodo: "Saldo RAPIDIN", monto: m, por: o.courierId, key: `saldo:${key}` });
+  if (!faltaPagar(o)) o.estadoPago = "confirmado";
+}
+/** Deshace un cobro con saldo ya liquidado (modo «al aceptar»): vuelve a quedar retenido. */
+function unsettleSaldo(db, o) {
+  const m = r2((o.saldoPagado || 0) - (o.saldoReembolsado || 0));
+  if (m <= 0) return;
+  const wc = wallet(db, o.clienteId), wr = wallet(db, o.courierId);
+  wc.saldo = r2(wc.saldo + m); wc.retenido = r2(wc.retenido + m); wr.ganancias = r2(wr.ganancias - m);
+  o.saldoPagado = 0; o.saldoReembolsado = 0; o.retencion = m;
+  registrarPago(o, { tipo: "reversion_saldo", metodo: "Saldo RAPIDIN", monto: m, por: o.courierId, key: `reversion:${o.id}:${(o.pagos || []).length}` });
+}
+/** Devuelve al cliente todo lo que este pedido le haya descontado o retenido, y anota lo que falta devolver por fuera. */
+function refundOrder(db, o) {
+  const externo = cobradoExterno(o), avisado = ["marcado", "en_revision"].includes(o.estadoPago), falta = faltaPagar(o);
+  if (o.pago !== "Saldo RAPIDIN" && o.courierId && (externo > 0 || avisado)) {
+    o.cobrado = externo;
+    addRefund(o, { metodo: o.pago, monto: externo || falta, de: o.courierId, estado: externo > 0 ? "pendiente" : "por_verificar", key: `rb-rep:${o.id}` });
+    notify(db, o.courierId, `Debes devolver el pago de ${o.codigo} al cliente. Márcalo en la entrega cuando lo hagas.`, o.id, `rb:${o.id}`);
+    notify(db, ADMINS, `${o.codigo} cancelado con pago externo: verificar la devolución.`, o.id, `rb-a:${o.id}`);
+  }
+  releaseClientHold(db, o);
+  const pagado = r2((o.saldoPagado || 0) - (o.saldoReembolsado || 0));
+  if (pagado > 0) {
+    const wc = wallet(db, o.clienteId), wr = wallet(db, o.courierId);
+    wc.saldo = r2(wc.saldo + pagado); wr.ganancias = r2(wr.ganancias - pagado); o.saldoReembolsado = o.saldoPagado;
+    registrarPago(o, { tipo: "reembolso_saldo", metodo: "Saldo RAPIDIN", monto: pagado, por: "sistema", key: `reembolso:${o.id}` });
+    ledger(db, { uid: o.clienteId, tipo: "reembolso", monto: pagado, ref: o.id, key: `refund:${o.id}`, nota: `Reembolso · ${o.codigo}` });
+  }
+  if (o.gestionado && ["marcado", "confirmado"].includes(o.pagoLocal?.estado)) {
+    addRefund(o, { metodo: o.pagoLocal.metodo, monto: o.pagoLocal.monto, de: "local", estado: o.pagoLocal.estado === "confirmado" ? "pendiente" : "por_verificar", key: `rb-local:${o.id}` });
+  }
+}
+/** El dinero recibido por fuera quedó devuelto: lo marca quien lo recibió, el cliente que lo recuperó o administración. */
+export function confirmRefund(actor, orderId, refundId) {
+  return txOrder(orderId, db => {
+    const u = activeUser(db, actor), o = order(db, orderId), r = (o.reembolsos || []).find(x => x.id === refundId);
+    ok(r, "Ese reembolso no existe.");
+    const receptor = r.de === "local" ? storeOwnerOf(db, o) : r.de;
+    ok(u.roles.admin || actor === receptor || actor === o.clienteId, "No puedes marcar este reembolso.");
+    ok(r.estado !== "devuelto", "Este reembolso ya está marcado como devuelto.");
+    o.reembolsos = o.reembolsos.map(x => (x.id === refundId ? { ...x, estado: "devuelto", confirmadoPor: actor, confirmado: now() } : x));
+    if (actor !== o.clienteId) notify(db, o.clienteId, `Registramos la devolución de S/ ${r.monto.toFixed(2)} por ${r.metodo} (${o.codigo}). Si no te llegó, repórtalo.`, o.id, `rb-ok:${r.id}`);
+    if (u.roles.admin) audit(db, actor, "confirmRefund", `${o.codigo}: S/ ${r.monto.toFixed(2)}`);
+  });
 }
 
 /* =========================================================
@@ -167,13 +278,14 @@ export function updateProfile(id, patch) {
 /** Cuentas Yape/Plin/Lemon donde un local con panel recibe el pago de los productos. */
 export const storeAccounts = e => (e?.cobros || []).filter(c => METODOS_DIRECTOS.includes(c.tipo) && /^9\d{8}$/.test(c.numero || ""));
 export const storeManaged = e => !!(e?.ownerUid && storeAccounts(e).length);
-export function createOrder(actor, { modalidad, descripcion, tienda, tiendaId, items, nota, entrega, pago, pagoLocal }) {
+export function createOrder(actor, { modalidad, descripcion, tienda, tiendaId, items, nota, entrega, pago, pagoLocal, saldoUsar, recojo = false }) {
   return tx(db => {
     const u = activeUser(db, actor);
     ok(u.roles.cliente, "Esta cuenta no puede crear pedidos.");
     ok(u.telefonoVerificado, "Verifica tu celular antes de pedir.");
     ok(db.zones.camana.activa, "Por ahora no estamos recibiendo pedidos.");
     ok(["libre", "tienda", "catalogo"].includes(modalidad), "Elige una modalidad.");
+    if (recojo) { ok(modalidad === "catalogo", "El recojo en local solo existe para pedidos del Market."); entrega = { pos: { x: 0.5, y: 0.5 }, referencia: "Recojo en el local" }; pago = "Efectivo"; }
     ok(entrega?.pos && entrega.pos.x >= 0.01 && entrega.pos.x <= 0.99 && entrega.pos.y >= 0.01 && entrega.pos.y <= 0.99, "Marca un punto de entrega dentro de la zona de Camaná.");
     const permitidos = ["Efectivo", ...METODOS_DIRECTOS, ...(db.config.saldoClienteHabilitado ? ["Saldo RAPIDIN"] : [])];
     ok(permitidos.includes(pago), "Elige un medio de pago válido.");
@@ -196,8 +308,9 @@ export function createOrder(actor, { modalidad, descripcion, tienda, tiendaId, i
       tienda = { id: e.id, nombre: e.nombre, direccion: e.direccion, pos: e.pos };
       descripcion = lista.map(x => `${x.cantidad} × ${x.nombre}`).join(", ");
       gestionado = storeManaged(e);
+      if (recojo) { ok(gestionado, `${e.nombre} aún no recibe pedidos para recoger.`); entrega = { pos: e.pos, referencia: "Recojo en el local" }; }
       if (gestionado) {
-        ok(pago !== "Saldo RAPIDIN", "El envío de este pedido se paga en efectivo, Yape, Plin o Lemon.");
+        ok(recojo || pago !== "Saldo RAPIDIN", "El envío de este pedido se paga en efectivo, Yape, Plin o Lemon.");
         // Los productos se pagan directo al local (Yape, Plin o Lemon) ANTES de que el local acepte.
         ok(pagoLocal && storeAccounts(e).some(c => c.tipo === pagoLocal.metodo), `Elige cómo pagaste a ${e.nombre}.`);
         ok(pagoLocal.pagado, `Paga ${"S/ " + subtotal.toFixed(2)} a ${e.nombre} y marca «Ya pagué».`);
@@ -209,22 +322,33 @@ export function createOrder(actor, { modalidad, descripcion, tienda, tiendaId, i
         if (tienda.id) { const e = db.establishments[tienda.id]; ok(e?.activo, "Ese establecimiento no está disponible."); ok(isOpen(e), `${e.nombre} está cerrado ahora (${statusLabel(e)}).`); }
       }
     }
+    // Pago combinado: cuánto de la billetera quiere usar; el resto va por el medio elegido.
+    saldoUsar = r2(+saldoUsar || 0);
+    if (pago === "Saldo RAPIDIN") saldoUsar = 0;
+    if (saldoUsar) {
+      ok(saldoUsar > 0, "El saldo a usar no puede ser negativo.");
+      ok(db.config.saldoClienteHabilitado, "El pago con saldo no está habilitado.");
+      ok(!gestionado, "El envío de este pedido se paga en efectivo, Yape, Plin o Lemon.");
+      const disp = saldoDisponible(wallet(db, actor));
+      ok(saldoUsar <= disp, `Solo tienes S/ ${disp.toFixed(2)} disponibles en tu billetera.`);
+    }
     if (modalidad !== "libre") km = roadKm(db.config.puntoEstrategico.pos, tienda.pos);
     const id = uid("o"), codigo = db.isFb ? `RP-${Date.now().toString(36).slice(-4).toUpperCase()}${Math.random().toString(36).slice(2, 4).toUpperCase()}` : `RP-${++db.seq}`;
     db.orders[id] = {
       id, codigo, clienteId: actor, modalidad, descripcion: descripcion.trim(), tienda: modalidad === "libre" ? null : tienda,
       items: lista, subtotal, nota: (nota || "").trim().slice(0, 200),
       entrega, pago, estado: gestionado ? "esperando_local" : "buscando_repartidor", estadoPago: "pendiente", courierId: null, ofertaAceptadaId: null,
-      tiendaId: modalidad === "catalogo" ? tienda.id : null, gestionado,
+      tiendaId: modalidad === "catalogo" ? tienda.id : null, gestionado, ...(recojo ? { recojo: true } : {}),
       ...(gestionado ? { pagoLocal: { metodo: pagoLocal.metodo, monto: subtotal, estado: "marcado", t: now() }, clienteNombre: u.nombre } : {}),
       precioTotal: null, comision: null, distanciaKm: km, creado: now(), actualizado: now(), offers: {},
       events: [{ t: now(), estado: "solicitado", por: actor }, { t: now(), estado: gestionado ? "esperando_local" : "buscando_repartidor", por: "sistema" }],
       tracking: null, calificacion: null, cambios: [], reportes: [], comprobante: null, retencion: 0,
+      ...(saldoUsar ? { saldoUsar } : {}),
     };
     if (gestionado) {
       const e = db.establishments[tienda.id];
-      notify(db, e.ownerUid, `Nuevo pedido ${codigo}: ${descripcion}. ${u.nombre} dice que pagó S/ ${subtotal.toFixed(2)} por ${pagoLocal.metodo}. Revisa y acéptalo.`, id, `store-new:${id}`);
-      notify(db, actor, `Enviamos tu pedido ${codigo} a ${tienda.nombre}. Cuando confirme tu pago, buscamos repartidor.`, id, `pub:${id}`);
+      notify(db, e.ownerUid, `Nuevo pedido ${recojo ? "PARA RECOGER" : ""} ${codigo}: ${descripcion}. ${u.nombre} dice que pagó S/ ${subtotal.toFixed(2)} por ${pagoLocal.metodo}. Revisa y acéptalo.`, id, `store-new:${id}`);
+      notify(db, actor, `Enviamos tu pedido ${codigo} a ${tienda.nombre}. ${recojo ? "Cuando confirme tu pago lo preparan y te avisamos para que pases a recogerlo." : "Cuando confirme tu pago, buscamos repartidor."}`, id, `pub:${id}`);
       return id;
     }
     notifyCouriers(db, db.orders[id]);
@@ -233,9 +357,21 @@ export function createOrder(actor, { modalidad, descripcion, tienda, tiendaId, i
   });
 }
 
-function notifyCouriers(db, o) {
-  const aviso = o.modalidad === "catalogo" ? `Nuevo pedido del Market (${o.tienda.nombre}): ${o.codigo}${o.gestionado ? " · productos ya pagados, solo ofertas tu envío" : ""}` : `Nuevo pedido en tu zona: ${o.codigo}`;
-  Object.values(db.couriers).forEach(c => { if (c.disponible && db.users[c.uid]?.roles.repartidor === "aprobado") notify(db, c.uid, aviso, o.id, `new:${o.id}`); });
+function notifyCouriers(db, o, { texto, key = `new:${o.id}`, excluir = [] } = {}) {
+  const aviso = texto || (o.modalidad === "catalogo" ? `Nuevo pedido del Market (${o.tienda.nombre}): ${o.codigo}${o.gestionado ? " · productos ya pagados, solo ofertas tu envío" : ""}` : `Nuevo pedido en tu zona: ${o.codigo}`);
+  Object.values(db.couriers).forEach(c => { if (c.disponible && db.users[c.uid]?.roles.repartidor === "aprobado" && !excluir.includes(c.uid)) notify(db, c.uid, aviso, o.id, key); });
+}
+/** El local vuelve a avisar a los repartidores disponibles (máximo una vez cada 3 minutos). */
+export function storeRequestCourier(actor, orderId) {
+  return txOrder(orderId, db => {
+    const { e, o } = storeOrder(db, actor, orderId);
+    ok(SEARCHING_STATES.includes(o.estado), "Este pedido no está buscando repartidor.");
+    const prev = o.solicitudRepartidor;
+    ok(!prev || now() - prev.t >= 180e3, "Ya avisaste hace un momento. Espera 3 minutos para volver a avisar.");
+    const veces = (prev?.veces || 0) + 1;
+    o.solicitudRepartidor = { t: now(), veces };
+    notifyCouriers(db, o, { texto: `${e.nombre} necesita repartidor para ${o.codigo}.`, key: `ping:${o.id}:${veces}`, excluir: o.reemplazo?.excluidos || [] });
+  });
 }
 
 /* ---------- El local atiende los pedidos del Market (panel de negocio) ---------- */
@@ -250,6 +386,11 @@ export function storeAcceptOrder(actor, orderId) {
     const { e, o } = storeOrder(db, actor, orderId);
     ok(o.estado === "esperando_local", o.estado === "cancelado" ? "El cliente canceló este pedido." : "Este pedido ya fue atendido.");
     o.pagoLocal.estado = "confirmado"; o.localAceptado = now();
+    if (o.recojo) {
+      o.estado = "preparando"; event(db, o, "preparando", actor, `${e.nombre} confirmó el pago y empezó a preparar el pedido (recojo en local)`);
+      notify(db, o.clienteId, `${e.nombre} confirmó tu pago y está preparando tu pedido ${o.codigo}. Te avisamos cuando esté listo para recoger.`, o.id, `store-ok:${o.id}`);
+      return;
+    }
     o.estado = "buscando_repartidor"; event(db, o, "buscando_repartidor", actor, `${e.nombre} confirmó el pago y aceptó el pedido`);
     notify(db, o.clienteId, `${e.nombre} confirmó tu pago y está preparando tu pedido ${o.codigo}. Ya buscamos repartidor.`, o.id, `store-ok:${o.id}`);
     notifyCouriers(db, o);
@@ -262,6 +403,7 @@ export function storeRejectOrder(actor, orderId, motivo) {
     ok(o.estado === "esperando_local", "Este pedido ya fue atendido.");
     ok(motivo && motivo.trim().length >= 4, "Indica el motivo para que el cliente lo sepa.");
     o.pagoLocal.estado = "rechazado"; o.localRechazo = { motivo: motivo.trim().slice(0, 160), t: now() };
+    addRefund(o, { metodo: o.pagoLocal.metodo, monto: o.pagoLocal.monto, de: "local", estado: "por_verificar", key: `rb-local:${o.id}` });
     o.estado = "cancelado"; event(db, o, "cancelado", actor, `${e.nombre} no aceptó el pedido: ${motivo.trim()}`);
     notify(db, o.clienteId, `${e.nombre} no pudo aceptar tu pedido ${o.codigo}: ${motivo.trim()}. Si ya pagaste, el local te devolverá el dinero.`, o.id, `store-no:${o.id}`);
   });
@@ -270,11 +412,29 @@ export function storeRejectOrder(actor, orderId, motivo) {
 export function storeMarkReady(actor, orderId) {
   tx(db => {
     const { e, o } = storeOrder(db, actor, orderId);
-    ok(!["esperando_local", "cancelado", "entregado"].includes(o.estado) && ESTADOS.indexOf(o.estado) < ESTADOS.indexOf("pedido_recogido"), "Este pedido ya no está en preparación.");
+    if (o.recojo) {
+      ok(o.estado === "preparando", "Este pedido ya no está en preparación.");
+      o.estado = "listo_recojo"; o.listoLocal = now(); event(db, o, "listo_recojo", actor, `${e.nombre}: pedido listo para que el cliente lo recoja`);
+      notify(db, o.clienteId, `¡Tu pedido ${o.codigo} está listo! Pasa a recogerlo a ${e.nombre}.`, o.id, `ready-c:${o.id}`);
+      return;
+    }
+    ok(!["esperando_local", "cancelado", "entregado", "por_confirmar", "en_revision"].includes(o.estado) && ESTADOS.indexOf(o.estado) < ESTADOS.indexOf("pedido_recogido"), "Este pedido ya no está en preparación.");
     ok(!o.listoLocal, "Ya avisaste que está listo.");
     o.listoLocal = now(); event(db, o, o.estado, actor, `${e.nombre}: pedido listo para recoger`);
     if (o.courierId) notify(db, o.courierId, `${e.nombre}: el pedido ${o.codigo} está listo para recoger.`, o.id, `ready:${o.id}`);
     notify(db, o.clienteId, `${e.nombre} terminó de preparar tu pedido ${o.codigo}.`, o.id, `ready-c:${o.id}`);
+  });
+}
+
+/** El cliente llegó al local y se llevó su pedido (solo «Recojo en local»). */
+export function storeDeliverPickup(actor, orderId) {
+  tx(db => {
+    const { e, o } = storeOrder(db, actor, orderId);
+    ok(o.recojo, "Este pedido no es de recojo en local.");
+    ok(o.estado === "listo_recojo", o.estado === "entregado" ? "Este pedido ya fue entregado." : "Primero marca el pedido como listo.");
+    o.estado = "entregado"; o.entregaConfirmada = { t: now(), por: actor };
+    event(db, o, "entregado", actor, "El cliente recogió su pedido en el local");
+    notify(db, o.clienteId, `Recogiste tu pedido ${o.codigo} en ${e.nombre}. ¡Buen provecho!`, o.id, `picked:${o.id}`);
   });
 }
 
@@ -354,8 +514,10 @@ export function deleteAddress(actor, id) {
   tx(db => { const u = activeUser(db, actor); u.direcciones = (u.direcciones || []).filter(d => d.id !== id); });
 }
 
-export function acceptOffer(actor, orderId, offerId) {
-  return tx(db => {
+export function acceptOffer(actor, orderId, offerId, { saldo } = {}) {
+  // Se leen en la misma transacción los otros pedidos del cliente que usan saldo, para no gastarlo dos veces.
+  const otros = Object.values(load().orders).filter(o => o.clienteId === actor && o.id !== orderId && usaSaldo(o) && !["entregado", "cancelado"].includes(o.estado)).map(o => o.id);
+  return txOrder(orderId, db => {
     activeUser(db, actor);
     const o = order(db, orderId);
     ok(o.clienteId === actor, "Este pedido no es tuyo.");
@@ -364,13 +526,17 @@ export function acceptOffer(actor, orderId, offerId) {
     ok(of && of.estado === "activa", "Esta oferta ya no está disponible.");
     ok(of.vence > now(), "Esta oferta venció. Elige otra.");
     ok(db.users[of.courierId]?.estado === "activo", "Este repartidor no está disponible.");
-    if (o.pago === "Saldo RAPIDIN") {
+    let usar = o.pago === "Saldo RAPIDIN" ? of.total : saldo ?? o.saldoUsar ?? 0;
+    ok(Number.isFinite(usar) && usar >= 0, "Revisa cuánto quieres usar de tu saldo.");
+    usar = r2(Math.min(usar, of.total));
+    if (usar > 0) {
       ok(db.config.saldoClienteHabilitado, "El pago con saldo no está habilitado.");
-      const w = wallet(db, actor);
-      ok(saldoDisponible(w) >= of.total, `Tu saldo disponible (S/ ${saldoDisponible(w).toFixed(2)}) no alcanza para esta oferta.`);
-      w.retenido = r2(w.retenido + of.total); o.retencion = of.total; o.estadoPago = "retenido";
-      ledger(db, { uid: actor, tipo: "retencion", monto: -of.total, ref: o.id, key: `hold:${o.id}`, nota: `Monto retenido · ${o.codigo}` });
+      ok(!o.gestionado, "El envío de este pedido se paga en efectivo, Yape, Plin o Lemon.");
     }
+    o.precioTotal = of.total;
+    holdSaldo(db, o, usar);
+    if (o.pago !== "Saldo RAPIDIN" && (usar || o.saldoUsar)) o.saldoUsar = usar;
+    if (!porCobrar(o)) o.estadoPago = "retenido";
     of.estado = "aceptada";
     Object.values(o.offers).forEach(x => {
       if (x.id !== of.id && x.estado === "activa") {
@@ -378,21 +544,136 @@ export function acceptOffer(actor, orderId, offerId) {
         notify(db, x.courierId, `El cliente eligió otra oferta en ${o.codigo}.`, o.id, `rej:${x.id}`);
       }
     });
-    o.courierId = of.courierId; o.ofertaAceptadaId = of.id; o.precioTotal = of.total; o.comision = of.comision;
+    o.comision = of.comision;
+    assignCourier(db, o, of, actor);
     // El repartidor elegido recién ahora puede ver el celular del cliente.
-    const me = db.users[actor]; o.contactoCliente = { telefono: me.telefono || "", whatsapp: me.whatsapp || me.telefono || "" };
-    const c = db.couriers[of.courierId];
-    const recogida = o.tienda?.pos || nearestShop(db, o.entrega.pos);
-    o.recogida = recogida;
-    o.tracking = { pos: { ...(c?.pos || recogida) }, t: now() };
-    event(db, o, "oferta_aceptada", actor);
-    event(db, o, "repartidor_asignado", "sistema");
-    o.estado = "repartidor_asignado";
-    if (o.pago === "Saldo RAPIDIN" && db.config.pagoSaldoLiberacion === "al_aceptar") settleSaldo(db, o);
+    shareContact(db, o);
     notify(db, of.courierId, `¡Te eligieron! Pedido ${o.codigo} asignado.`, o.id, `acc:${of.id}`);
-    notify(db, actor, `${first(db, of.courierId)} es tu repartidor para ${o.codigo}.`, o.id, `asg:${o.id}`);
+    notify(db, actor, `${first(db, of.courierId)} es tu repartidor para ${o.codigo}.`, o.id, `asg:${of.id}`);
+    notifyStore(db, o, `${name(db, of.courierId)} recogerá ${o.codigo}. Envío aprobado por el cliente: S/ ${of.tarifa.toFixed(2)}.`, `s-asg:${of.id}`);
+  }, otros);
+}
+function shareContact(db, o) {
+  const c = db.users[o.clienteId];
+  if (c?.telefono) o.contactoCliente = { telefono: c.telefono, whatsapp: c.whatsapp || c.telefono };
+}
+function assignCourier(db, o, of, por) {
+  const c = db.couriers[of.courierId];
+  o.courierId = of.courierId; o.ofertaAceptadaId = of.id;
+  o.recogida = o.recogida || o.tienda?.pos || nearestShop(db, o.entrega.pos);
+  o.tracking = { pos: { ...(c?.pos || o.recogida) }, t: now() };
+  o.asignaciones = [...(o.asignaciones || []), { courierId: of.courierId, tarifa: of.tarifa, total: o.precioTotal, desde: now(), hasta: null, motivo: null }];
+  event(db, o, "oferta_aceptada", por);
+  event(db, o, "repartidor_asignado", "sistema");
+  o.estado = "repartidor_asignado";
+  if (o.retencion && db.config.pagoSaldoLiberacion === "al_aceptar") settleSaldo(db, o);
+}
+/** El cliente rechaza una tarifa: se libera la comisión y el pedido sigue buscando. No se cobra nada. */
+export function rejectOffer(actor, orderId, offerId) {
+  return txOrder(orderId, db => {
+    activeUser(db, actor);
+    const o = order(db, orderId);
+    ok(o.clienteId === actor, "Este pedido no es tuyo.");
+    ok(OPEN_STATES.includes(o.estado), "Este pedido ya no está recibiendo ofertas.");
+    const of = o.offers[offerId];
+    ok(of && of.estado === "activa", "Esta oferta ya no está disponible.");
+    of.estado = "rechazada"; releaseOffer(db, o, of, "rechazada por el cliente");
+    if (!Object.values(o.offers).some(x => x.estado === "activa")) { o.estado = "buscando_repartidor"; event(db, o, "buscando_repartidor", actor, "El cliente rechazó la tarifa"); }
+    notify(db, of.courierId, `El cliente no aceptó tu tarifa en ${o.codigo}. Puedes enviar otra.`, o.id, `rej:${of.id}`);
+    notifyStore(db, o, `El cliente rechazó una tarifa de ${o.codigo}. Seguimos buscando repartidor.`, `s-rej:${of.id}`);
   });
 }
+
+/* ---------- Reemplazo de repartidor (se conserva la tarifa aprobada) ---------- */
+export const pagoEntregado = o => cobradoExterno(o) > 0 || ["marcado", "en_revision"].includes(o.estadoPago);
+function releaseCourier(db, o, por, motivo) {
+  const anterior = o.courierId, of = o.offers[o.ofertaAceptadaId];
+  ok(of, "Este pedido no tiene una tarifa aprobada.");
+  unsettleSaldo(db, o);
+  releaseOffer(db, o, of, "reemplazo"); of.estado = "reemplazada";
+  const lista = o.asignaciones?.length ? [...o.asignaciones] : [{ courierId: anterior, tarifa: of.tarifa, total: o.precioTotal, desde: of.creado }];
+  lista[lista.length - 1] = { ...lista[lista.length - 1], hasta: now(), motivo, liberadoPor: por };
+  o.asignaciones = lista;
+  o.reemplazo = {
+    desde: now(), motivo, anterior, excluidos: [...new Set([...(o.reemplazo?.excluidos || []), anterior])],
+    costoProductos: r2(o.precioTotal - of.tarifa), tarifa: of.tarifa, total: o.precioTotal, tiempo: of.tiempo,
+  };
+  o.cambios.forEach(c => { if (c.estado === "pendiente") c.estado = "anulado"; });
+  o.courierId = null; o.ofertaAceptadaId = null; o.tracking = null; o.contactoCliente = null; o.pagoMarcado = null; o.alertaSinReemplazo = null;
+  o.estadoPago = porCobrar(o) ? "pendiente" : "retenido";
+  o.estado = "buscando_reemplazo"; event(db, o, "buscando_reemplazo", por, "Cambio de repartidor");
+  const n = intento(o);
+  notify(db, o.clienteId, `Estamos buscando otro repartidor para ${o.codigo}. Tu tarifa se mantiene: no pagas de nuevo.`, o.id, `swap:${o.id}:${n}`);
+  notifyStore(db, o, `${first(db, anterior)} ya no recogerá ${o.codigo}. Buscamos reemplazo con la misma tarifa (S/ ${of.tarifa.toFixed(2)}).`, `s-swap:${o.id}:${n}`);
+  notifyCouriers(db, o, { texto: `Reemplazo urgente en ${o.codigo}: envío fijo de S/ ${of.tarifa.toFixed(2)}.`, key: `swap-r:${o.id}:${n}`, excluir: o.reemplazo.excluidos });
+}
+export function requestReplacement(actor, orderId, motivo) {
+  return txOrder(orderId, db => {
+    approvedCourier(db, actor);
+    const o = order(db, orderId);
+    ok(o.courierId === actor, "Este pedido no está asignado a ti.");
+    ok(REASIGNABLE.includes(o.estado), "El pedido ya salió del local o terminó: no se puede reasignar. Usa «Reportar al cliente» o escribe a soporte.");
+    ok(!pagoEntregado(o), "El cliente ya te pagó o avisó que pagó. Devuélvele el dinero y pide el reemplazo a soporte.");
+    ok(motivo && motivo.trim().length >= 6, "Indica el motivo del reemplazo.");
+    releaseCourier(db, o, actor, motivo.trim().slice(0, 200));
+    notify(db, ADMINS, `${name(db, actor)} pidió reemplazo en ${o.codigo}: ${motivo.trim().slice(0, 80)}`, o.id, `swap-a:${o.id}:${intento(o)}`);
+  });
+}
+/** Administración libera al repartidor (no responde, o ya había cobrado y devolvió el dinero). */
+export function adminReleaseCourier(actor, orderId, motivo, { devuelto = false } = {}) {
+  return txOrder(orderId, db => {
+    admin(db, actor);
+    const o = order(db, orderId);
+    ok(o.courierId && REASIGNABLE.includes(o.estado), "Este pedido ya no se puede reasignar.");
+    ok(motivo && motivo.trim().length >= 6, "Indica el motivo del reemplazo.");
+    if (pagoEntregado(o)) {
+      ok(devuelto, "Confirma primero que el repartidor devolvió el dinero al cliente.");
+      addRefund(o, { metodo: o.pago, monto: cobradoExterno(o) || faltaPagar(o), de: o.courierId, estado: "devuelto", confirmadoPor: actor, key: `rb-swap:${o.id}:${intento(o)}` });
+      o.cobrado = 0; o.estadoPago = "pendiente";
+    }
+    const anterior = o.courierId;
+    releaseCourier(db, o, actor, motivo.trim().slice(0, 200));
+    notify(db, anterior, `Administración reasignó ${o.codigo}. Ya no eres el repartidor y no se te cobra comisión.`, o.id, `swap-x:${o.id}:${intento(o)}`);
+    audit(db, actor, "adminReleaseCourier", `${o.codigo}: ${motivo.trim()}`);
+  });
+}
+/** El primero que confirma se queda con el servicio. No recibe precio: la tarifa aprobada no se puede cambiar. */
+export function takeReplacement(actor, orderId) {
+  return txOrder(orderId, db => {
+    approvedCourier(db, actor);
+    ok(db.couriers[actor].disponible, "Activa «Disponible» para tomar servicios.");
+    const o = order(db, orderId), r = o.reemplazo;
+    ok(o.estado === "buscando_reemplazo" && !o.courierId && r, "Otro repartidor ya tomó este servicio.");
+    ok(o.clienteId !== actor, "No puedes tomar tu propio pedido.");
+    ok(!r.excluidos.includes(actor), "Ya dejaste este servicio, no puedes volver a tomarlo.");
+    const w = wallet(db, actor), comision = o.comision;
+    ok(walletDisponible(w) >= comision, `Necesitas S/ ${comision.toFixed(2)} disponibles en tu billetera para reservar la comisión.`);
+    const id = uid("of");
+    o.offers[id] = { id, courierId: actor, costoProductos: r.costoProductos, tarifa: r.tarifa, total: r.total, tiempo: r.tiempo, mensaje: "", estado: "aceptada", comision, reservaActiva: true, creado: now(), vence: now(), reemplazo: true };
+    w.reservado = r2(w.reservado + comision);
+    ledger(db, { uid: actor, tipo: "reserva", monto: -comision, ref: o.id, key: `reserve:${id}`, nota: `Comisión reservada · ${o.codigo}` });
+    o.chatDesde = now();
+    assignCourier(db, o, o.offers[id], actor);
+    notify(db, actor, `Tomaste ${o.codigo}. Envío: S/ ${r.tarifa.toFixed(2)}.`, o.id, `acc:${id}`);
+    notify(db, o.clienteId, `${first(db, actor)} es tu nuevo repartidor para ${o.codigo}. La tarifa no cambia.`, o.id, `asg:${id}`);
+    notifyStore(db, o, `Nuevo repartidor para ${o.codigo}: ${name(db, actor)}. Envío: S/ ${r.tarifa.toFixed(2)}.`, `s-asg:${id}`);
+  });
+}
+/** Si nadie toma el reemplazo, el cliente puede pedir ofertas nuevas: la tarifa anterior queda sin efecto con su permiso. */
+export function reopenForOffers(actor, orderId) {
+  return txOrder(orderId, db => {
+    activeUser(db, actor);
+    const o = order(db, orderId);
+    ok(o.clienteId === actor, "Este pedido no es tuyo.");
+    ok(o.estado === "buscando_reemplazo", "Este pedido no está buscando reemplazo.");
+    releaseClientHold(db, o);
+    o.precioTotal = null; o.comision = null; o.reemplazo = null; o.estadoPago = "pendiente"; o.publicado = now();
+    o.estado = "buscando_repartidor"; event(db, o, "buscando_repartidor", actor, "El cliente pidió ofertas nuevas");
+    notifyCouriers(db, o, { key: `reopen:${o.id}:${intento(o)}` });
+    notifyStore(db, o, `El cliente pidió tarifas nuevas para ${o.codigo}.`, `s-reopen:${o.id}:${intento(o)}`);
+  });
+}
+
 function nearestShop(db, pos) {
   const shops = Object.values(db.establishments).filter(e => e.activo);
   shops.sort((a, b) => distKm(a.pos, pos) - distKm(b.pos, pos));
@@ -400,7 +681,7 @@ function nearestShop(db, pos) {
 }
 
 export function cancelOrder(actor, orderId, motivo = "") {
-  tx(db => {
+  return txOrder(orderId, db => {
     const u = activeUser(db, actor);
     const o = order(db, orderId);
     const isAdmin = u.roles.admin;
@@ -410,7 +691,7 @@ export function cancelOrder(actor, orderId, motivo = "") {
       ? "El local ya aceptó y está preparando tu pedido, por eso ya no se puede cancelar. Si hay un problema, repórtalo."
       : "El repartidor ya llegó al local o está con tu pedido, por eso ya no se puede cancelar. Si hay un problema, repórtalo.");
     Object.values(o.offers).forEach(x => { if (["activa", "aceptada"].includes(x.estado)) { if (x.estado === "activa") x.estado = "retirada"; releaseOffer(db, o, x, "pedido cancelado"); } });
-    releaseClientHold(db, o);
+    refundOrder(db, o);
     o.estado = "cancelado"; o.tracking = null;
     event(db, o, "cancelado", actor, motivo || (isAdmin ? "Cancelado por administración" : "Cancelado por el cliente"));
     if (o.courierId) notify(db, o.courierId, `El pedido ${o.codigo} fue cancelado. No se te cobra comisión.`, o.id, `cancel-c:${o.id}`);
@@ -422,12 +703,13 @@ export function cancelOrder(actor, orderId, motivo = "") {
 
 /** El cliente solo toca «Ya pagué»: no envía código ni captura. El repartidor revisa su Yape/Plin/Lemon y confirma. */
 export function markOrderPaid(actor, orderId) {
-  tx(db => {
+  return txOrder(orderId, db => {
     const o = order(db, orderId);
     ok(o.clienteId === actor, "Este pedido no es tuyo.");
     ok(METODOS_DIRECTOS.includes(o.pago), "Este pedido no se paga por transferencia.");
     ok(o.courierId && ACTIVE_STATES.includes(o.estado), "Podrás pagar cuando tengas un repartidor asignado.");
     ok(["pendiente", "en_revision"].includes(o.estadoPago), "Ya avisaste que pagaste.");
+    ok(faltaPagar(o) > 0, "No tienes ningún importe pendiente en este pedido.");
     o.estadoPago = "marcado"; o.pagoMarcado = now();
     event(db, o, o.estado, actor, `Cliente marcó «ya pagué» por ${o.pago}`);
     notify(db, o.courierId, `${first(db, actor)} dice que ya te pagó ${o.codigo} por ${o.pago}. Revisa y confirma.`, o.id, `paid:${o.id}:${o.events.length}`);
@@ -459,14 +741,23 @@ export function markChatRead(actor, orderId) {
   if (!o || !chatUnread(o, actor)) return;
   tx(db => { const x = db.orders[orderId]; (x.chatLeido ||= {})[actor] = now(); });
 }
+/** Registra que el repartidor recibió el importe externo pendiente (nunca la parte pagada con saldo). */
+function recibirPago(db, o, actor) {
+  const monto = faltaPagar(o);
+  o.cobrado = r2(cobradoExterno(o) + monto); o.estadoPago = "confirmado";
+  registrarPago(o, { tipo: "cobro_externo", metodo: o.pago, monto, por: actor, key: `cobro:${o.id}:${(o.pagos || []).length}` });
+  event(db, o, o.estado, actor, `Pago de S/ ${monto.toFixed(2)} por ${o.pago} confirmado`);
+  notify(db, o.clienteId, `${first(db, actor)} confirmó tu pago de S/ ${monto.toFixed(2)} (${o.codigo}). ¡Gracias!`, o.id, `pconf:${o.id}:${o.cobrado}`);
+}
 export function confirmOrderPayment(actor, orderId, recibido) {
-  tx(db => {
+  return txOrder(orderId, db => {
     const o = order(db, orderId);
     ok(o.courierId === actor, "Este pedido no está asignado a ti.");
-    if (o.pago === "Efectivo") { ok(recibido, "Para efectivo solo confirmas al recibir el dinero."); o.estadoPago = "confirmado"; return; }
-    ok(o.estadoPago !== "confirmado", "Este pago ya está confirmado.");
+    ok([...ACTIVE_STATES, "por_confirmar", "en_revision"].includes(o.estado), "Este pedido ya no admite confirmar pagos.");
+    ok(faltaPagar(o) > 0, "Este pago ya está confirmado.");
+    if (o.pago === "Efectivo") ok(recibido, "Para efectivo solo confirmas al recibir el dinero.");
     // El repartidor puede confirmar apenas le llega, aunque el cliente no haya tocado «Ya pagué».
-    if (recibido) { o.estadoPago = "confirmado"; event(db, o, o.estado, actor, `Pago por ${o.pago} confirmado`); notify(db, o.clienteId, `${first(db, actor)} confirmó tu pago de ${o.codigo}. ¡Gracias!`, o.id, `pconf:${o.id}`); }
+    if (recibido) recibirPago(db, o, actor);
     else {
       ok(o.estadoPago === "marcado", "El cliente aún no avisa que pagó.");
       o.estadoPago = "en_revision";
@@ -531,18 +822,27 @@ export function proposeOrderChange(actor, orderId, { nuevoTotal, motivo }) {
   });
 }
 export function approveOrderChange(actor, orderId, changeId, aprobar) {
-  tx(db => {
+  return txOrder(orderId, db => {
     const o = order(db, orderId);
     ok(o.clienteId === actor, "Este pedido no es tuyo.");
     const ch = o.cambios.find(c => c.id === changeId);
     ok(ch && ch.estado === "pendiente", "Este cambio ya fue respondido.");
-    if (aprobar && o.pago === "Saldo RAPIDIN" && o.retencion) {
-      const w = wallet(db, actor), diff = r2(ch.nuevoTotal - o.retencion);
-      ok(diff <= 0 || saldoDisponible(w) >= diff, "Tu saldo no alcanza para el nuevo precio.");
-      w.retenido = r2(w.retenido + diff); o.retencion = ch.nuevoTotal;
+    ok(ACTIVE_STATES.includes(o.estado), "Este pedido ya no admite cambios de precio.");
+    if (aprobar) {
+      const cobrado = cobradoExterno(o), antes = porCobrar(o), liquidado = r2((o.saldoPagado || 0) - (o.saldoReembolsado || 0)) > 0;
+      if (liquidado) unsettleSaldo(db, o);
+      o.precioTotal = ch.nuevoTotal;
+      if (o.pago === "Saldo RAPIDIN") holdSaldo(db, o, ch.nuevoTotal);
+      else if (o.saldoUsar) holdSaldo(db, o, r2(Math.min(o.saldoUsar, ch.nuevoTotal)));
+      if (liquidado) settleSaldo(db, o);
+      const ahora = porCobrar(o);
+      if (o.pago !== "Saldo RAPIDIN" && ahora !== antes) {
+        if (cobrado > ahora) addRefund(o, { metodo: o.pago, monto: cobrado - ahora, de: o.courierId, estado: "pendiente", key: `rb-cambio:${ch.id}` });
+        if (cobrado) o.cobrado = r2(Math.min(cobrado, ahora));
+        o.estadoPago = !ahora ? "retenido" : cobrado >= ahora ? "confirmado" : "pendiente";
+      }
     }
     ch.estado = aprobar ? "aprobado" : "rechazado";
-    if (aprobar) o.precioTotal = ch.nuevoTotal;
     notify(db, o.courierId, `El cliente ${aprobar ? "aprobó" : "rechazó"} el cambio en ${o.codigo}.`, o.id);
   });
 }
@@ -606,7 +906,8 @@ export function updatePayoutAccounts(actor, cuentas) {
 
 export function submitOffer(actor, orderId, { costoProductos, tarifa, tiempo, mensaje }) {
   costoProductos = +costoProductos || 0;
-  return tx(db => {
+  tarifa = +tarifa;
+  return txOrder(orderId, db => {
     approvedCourier(db, actor);
     const c = db.couriers[actor];
     ok(c.disponible, "Activa «Disponible» para enviar ofertas.");
@@ -628,11 +929,12 @@ export function submitOffer(actor, orderId, { costoProductos, tarifa, tiempo, me
     ledger(db, { uid: actor, tipo: "reserva", monto: -comision, ref: o.id, key: `reserve:${id}`, nota: `Comisión reservada · ${o.codigo}` });
     if (o.estado === "buscando_repartidor") { o.estado = "ofertas_recibidas"; event(db, o, "ofertas_recibidas", "sistema"); }
     notify(db, o.clienteId, `Nueva oferta de ${first(db, actor)} en ${o.codigo}: S/ ${o.offers[id].total.toFixed(2)}.`, o.id, `offer:${id}`);
+    notifyStore(db, o, `${first(db, actor)} propuso llevar ${o.codigo} por S/ ${r2(tarifa).toFixed(2)}. Falta que el cliente apruebe.`, `s-offer:${id}`);
     return id;
   });
 }
 export function withdrawOffer(actor, orderId, offerId) {
-  tx(db => {
+  return txOrder(orderId, db => {
     const o = order(db, orderId), of = o.offers[offerId];
     ok(of && of.courierId === actor && of.estado === "activa", "Esta oferta ya no se puede retirar.");
     of.estado = "retirada"; releaseOffer(db, o, of, "retirada");
@@ -641,15 +943,18 @@ export function withdrawOffer(actor, orderId, offerId) {
 }
 
 export function advanceOrderState(actor, orderId, nuevo, extra = {}) {
-  tx(db => {
+  return txOrder(orderId, db => {
     approvedCourier(db, actor);
     const o = order(db, orderId);
     ok(o.courierId === actor, "Este pedido no está asignado a ti.");
     ok(NEXT_BY_COURIER[o.estado] === nuevo, `No puedes pasar de «${ESTADO_LABEL[o.estado]}» a «${ESTADO_LABEL[nuevo] || nuevo}».`);
     if (nuevo === "por_confirmar") {
       // El repartidor marca la entrega SIN foto ni comprobante: el cliente la confirma con un toque.
-      if (o.pago === "Efectivo") { ok(extra.efectivoRecibido, "Confirma que recibiste el efectivo."); o.estadoPago = "confirmado"; }
-      else if (METODOS_DIRECTOS.includes(o.pago)) ok(o.estadoPago === "confirmado", "Confirma el pago del cliente antes de marcar la entrega.");
+      if (faltaPagar(o) > 0) {
+        if (o.pago === "Efectivo") { ok(extra.efectivoRecibido, "Confirma que recibiste el efectivo."); recibirPago(db, o, actor); }
+        else fail("Confirma el pago del cliente antes de marcar la entrega.");
+      }
+      o.cambios.forEach(c => { if (c.estado === "pendiente") c.estado = "anulado"; });
       o.entregaMarcada = now(); o.tracking = null;
     }
     o.estado = nuevo; event(db, o, nuevo, actor);
@@ -660,7 +965,9 @@ export function advanceOrderState(actor, orderId, nuevo, extra = {}) {
       camino_a_entrega: `Tu pedido ${o.codigo} va en camino.`,
       por_confirmar: `${first(db, actor)} marcó tu pedido ${o.codigo} como entregado. ¿Lo recibiste? Confírmalo con un toque.`,
     }[nuevo];
-    if (msg) notify(db, o.clienteId, msg, o.id, `st:${o.id}:${nuevo}`);
+    if (msg) notify(db, o.clienteId, msg, o.id, `st:${o.id}:${nuevo}:${intento(o)}`);
+    const local = { camino_a_recogida: `${first(db, actor)} va camino a tu local por ${o.codigo}.`, pedido_recogido: `${first(db, actor)} recogió ${o.codigo}.`, por_confirmar: `${first(db, actor)} marcó ${o.codigo} como entregado.` }[nuevo];
+    if (local) notifyStore(db, o, local, `s-st:${o.id}:${nuevo}:${intento(o)}`);
   });
 }
 
@@ -676,10 +983,11 @@ function finalizeDelivery(db, o, por, nota) {
   db.couriers[o.courierId].completados++;
   o.estado = "entregado"; o.tracking = null; o.entregaConfirmada = { t: now(), por };
   event(db, o, "entregado", por, nota);
+  notifyStore(db, o, `${o.codigo} fue entregado al cliente.`, `s-done:${o.id}`);
 }
 /** El cliente confirma que recibió (o no) el pedido que el repartidor marcó como entregado. */
 export function confirmDelivery(actor, orderId, recibido, detalle = "") {
-  tx(db => {
+  return txOrder(orderId, db => {
     const o = order(db, orderId);
     ok(o.clienteId === actor, "Este pedido no es tuyo.");
     ok(o.estado === "por_confirmar", "Este pedido no está esperando tu confirmación.");
@@ -708,7 +1016,7 @@ export function resolveDelivery(actor, orderId, entregado, nota = "") {
     o.reportes.forEach(r => (r.estado = "resuelto"));
     audit(db, actor, "resolveDelivery", `${o.codigo}: ${entregado ? "entregado" : "no entregado"}${nota ? " · " + nota : ""}`);
   });
-  if (!entregado) cancelOrder(actor, orderId, nota || "Entrega no realizada (revisión)");
+  if (!entregado) return cancelOrder(actor, orderId, nota || "Entrega no realizada (revisión)");
 }
 
 /** Ubicación del repartidor. En la versión real llega cada 5–10 s y el backend decide «repartidor cerca». */
@@ -720,7 +1028,7 @@ export function updateTracking(courierId, orderId, pos) {
     if (db.couriers[courierId]) db.couriers[courierId].pos = pos;
     if (o.estado === "camino_a_entrega" && distKm(pos, o.entrega.pos) * 1000 <= db.config.umbralCercaM) {
       o.estado = "repartidor_cerca"; event(db, o, "repartidor_cerca", "sistema");
-      notify(db, o.clienteId, `Tu repartidor está cerca (${o.codigo}).`, o.id, `near:${o.id}`);
+      notify(db, o.clienteId, `Tu repartidor está cerca (${o.codigo}).`, o.id, `near:${o.id}:${intento(o)}`);
     }
   });
 }
@@ -731,8 +1039,11 @@ export function runScheduled(who = null) {
   // Con Firebase cada navegador solo procesa los pedidos en los que participa (las reglas no dejan tocar los demás).
   const mine = o => !db.isFb || (who && (o.clienteId === who || o.courierId === who || db.users[who]?.roles.admin));
   const autoMs = (db.config.autoConfirmarMin || 30) * 60e3;
-  const needs = Object.values(db.orders).filter(mine).some(o =>
-    (OPEN_STATES.includes(o.estado) && (Object.values(o.offers).some(x => x.estado === "activa" && x.vence <= t) || (!o.gestionado && t - o.creado > 3600e3) || (o.gestionado && !o.alertaSinRepartidor && t - o.localAceptado > 15 * 60e3))) ||
+  // Tras un reemplazo, el celular del cliente se vuelve a compartir desde su propio navegador.
+  const sinContacto = o => o.clienteId === who && o.courierId && ACTIVE_STATES.includes(o.estado) && !o.contactoCliente && !!db.users[who]?.telefono;
+  const sinReemplazo = o => o.estado === "buscando_reemplazo" && !o.alertaSinReemplazo && t - o.reemplazo?.desde > 10 * 60e3;
+  const needs = Object.values(db.orders).filter(mine).some(o => sinContacto(o) || sinReemplazo(o) ||
+    (OPEN_STATES.includes(o.estado) && (Object.values(o.offers).some(x => x.estado === "activa" && x.vence <= t) || (!o.gestionado && t - (o.publicado || o.creado) > 3600e3) || (o.gestionado && !o.alertaSinRepartidor && t - o.localAceptado > 15 * 60e3))) ||
     (o.estado === "por_confirmar" && t - o.entregaMarcada > autoMs));
   if (!needs) return;
   tx(db => {
@@ -742,6 +1053,13 @@ export function runScheduled(who = null) {
         notify(db, o.courierId, `${o.codigo} se confirmó automáticamente como entregado.`, o.id, `auto:${o.id}`);
         notify(db, o.clienteId, `Dimos por recibido tu pedido ${o.codigo}. Si hubo un problema, repórtalo desde el pedido.`, o.id, `autoc:${o.id}`);
         return;
+      }
+      if (sinContacto(o)) shareContact(db, o);
+      if (sinReemplazo(o)) {
+        // Nunca se cancela solo: se avisa para que alguien ayude.
+        o.alertaSinReemplazo = t;
+        notify(db, ADMINS, `${o.codigo} lleva 10 min sin reemplazo de repartidor.`, o.id, `noswap:${o.id}:${intento(o)}`);
+        notify(db, o.clienteId, `Aún buscamos reemplazo para ${o.codigo}. Puedes esperar o pedir ofertas nuevas desde el pedido.`, o.id, `noswap-c:${o.id}:${intento(o)}`);
       }
       if (!OPEN_STATES.includes(o.estado)) return;
       Object.values(o.offers).forEach(x => {
@@ -757,7 +1075,7 @@ export function runScheduled(who = null) {
         }
         return;
       }
-      if (t - o.creado > 3600e3) {
+      if (t - (o.publicado || o.creado) > 3600e3) {
         o.estado = "cancelado"; event(db, o, "cancelado", "sistema", "Sin oferta aceptada en 60 minutos");
         notify(db, o.clienteId, `Tu solicitud ${o.codigo} venció sin oferta aceptada.`, o.id, `stale:${o.id}`);
       }
@@ -986,6 +1304,11 @@ export function resolvePayment(actor, orderId, decision) {
     admin(db, actor);
     const o = order(db, orderId);
     ok(o.estadoPago === "en_revision", "Este pago no está en revisión.");
+    if (decision === "confirmar" && faltaPagar(o) > 0) {
+      const monto = faltaPagar(o);
+      o.cobrado = r2(cobradoExterno(o) + monto);
+      registrarPago(o, { tipo: "cobro_externo", metodo: o.pago, monto, por: actor, key: `cobro:${o.id}:${(o.pagos || []).length}` });
+    }
     o.estadoPago = decision === "confirmar" ? "confirmado" : "pendiente";
     notify(db, o.clienteId, decision === "confirmar" ? `Confirmamos tu pago de ${o.codigo}.` : `No pudimos confirmar tu pago de ${o.codigo}. Vuelve a enviarlo.`, o.id);
     notify(db, o.courierId, decision === "confirmar" ? `Administración confirmó el pago de ${o.codigo}.` : `Pago de ${o.codigo} no confirmado: el cliente debe pagar de nuevo.`, o.id);

@@ -3,7 +3,7 @@ import * as api from "../core/api.js";
 import { ESTADOS, ESTADO_LABEL, MODALIDAD } from "../core/api.js";
 import { $, esc, fmtDate, sol, avatar, stars, payTag, run, contactButtons, IC_CHAT } from "../ui.js";
 import { espIcon, ESPECIALIDADES } from "../core/store.js";
-import { mapBox } from "../map.js";
+import { mapBox, posToLatLng } from "../map.js";
 
 const FLOW = ["solicitado", "ofertas_recibidas", "oferta_aceptada", "camino_a_recogida", "en_establecimiento", "pedido_recogido", "camino_a_entrega", "repartidor_cerca", "por_confirmar", "entregado"];
 
@@ -16,18 +16,86 @@ export function timeline(o) {
     return `<ol class="timeline">${o.events.filter(e => FLOW.includes(e.estado)).map(e => `<li class="done"><span>${esc(ESTADO_LABEL[e.estado])}</span><time>${fmtDate(e.t)}</time></li>`).join("")}
       <li class="cancel"><span>Cancelado${ev?.nota ? ` · ${esc(ev.nota)}` : ""}</span><time>${ev ? fmtDate(ev.t) : ""}</time></li></ol>`;
   }
-  const cur = ESTADOS.indexOf(o.estado);
+  if (o.recojo) {
+    const F = ["esperando_local", "preparando", "listo_recojo", "entregado"], k = F.indexOf(o.estado);
+    return `<ol class="timeline">${F.map((s, i) => `<li class="${s === o.estado ? (s === "entregado" ? "done" : "now") : i < k ? "done" : ""}"><span>${s === "esperando_local" ? "Esperando al local" : ESTADO_LABEL[s]}</span>${at[s] ? `<time>${fmtDate(at[s])}</time>` : ""}</li>`).join("")}</ol>`;
+  }
+  const swap = o.estado === "buscando_reemplazo";
+  const cur = ESTADOS.indexOf(swap ? "repartidor_asignado" : o.estado);
   return `<ol class="timeline">${FLOW.map(s => {
     const i = ESTADOS.indexOf(s);
     const cls = s === o.estado ? (s === "entregado" ? "done" : "now") : i < cur ? "done" : "";
     const label = s === "en_establecimiento" && o.modalidad === "libre" ? "Comprando tu pedido" : ESTADO_LABEL[s];
     return `<li class="${cls}"><span>${esc(label)}</span>${at[s] ? `<time>${fmtDate(at[s])}</time>` : ""}</li>`;
-  }).join("")}</ol>`;
+  }).join("")}${swap ? `<li class="now"><span>${ESTADO_LABEL.buscando_reemplazo}</span></li>` : ""}</ol>`;
+}
+
+/** Avance del pedido en 4 pasos: { d: pasos completos, titulo, pasos: [[icono, nombre], ...] } */
+export function trackInfo(o, db) {
+  const e = o.tienda?.nombre || "el local";
+  const pasos = o.recojo ? [["🧾", "Confirmado"], ["🍳", "Preparando"], ["🛍️", "Listo"], ["🏠", "Recogido"]]
+    : o.gestionado ? [["🧾", "Confirmado"], ["🍳", "Preparando"], ["🛵", "En camino"], ["🏠", "Entregado"]]
+    : [["🧾", "Publicado"], ["🛒", o.modalidad === "libre" ? "Comprando" : "Recogiendo"], ["🛵", "En camino"], ["🏠", "Entregado"]];
+  const T = {
+    esperando_local: [0, `${e} está revisando tu pago.`],
+    preparando: [1, `${e} aceptó tu orden y la está preparando.`],
+    listo_recojo: [2, `¡Tu pedido está listo! Pasa a recogerlo a ${e}.`],
+    buscando_repartidor: o.gestionado ? [1, `${e} está preparando tu pedido. Elige quién te lo lleva.`] : [0, "Buscando repartidor para tu pedido."],
+    ofertas_recibidas: o.gestionado ? [1, "Tienes ofertas de repartidores. Elige una."] : [0, "Tienes ofertas de repartidores. Elige una."],
+    buscando_reemplazo: [1, "Buscando otro repartidor con la misma tarifa."],
+    oferta_aceptada: [1, "Tu repartidor se prepara para ir por tu pedido."], repartidor_asignado: [1, "Tu repartidor se prepara para ir por tu pedido."],
+    camino_a_recogida: [1, `Tu repartidor va en camino a ${o.tienda ? e : "recoger tu pedido"}.`],
+    en_establecimiento: [1, o.modalidad === "libre" ? "Tu repartidor está comprando tu pedido." : `Tu repartidor está en ${e}.`],
+    pedido_recogido: [2, "Tu repartidor ya tiene tu pedido y sale hacia ti."], camino_a_entrega: [2, "Tu delivery va en camino a tu dirección."], repartidor_cerca: [2, "Tu delivery está muy cerca."],
+    por_confirmar: [3, "Tu pedido llegó. Confírmalo con un toque."], en_revision: [3, "Estamos revisando la entrega de tu pedido."],
+    entregado: [4, o.recojo ? "Recogiste tu pedido. ¡Buen provecho!" : "Pedido entregado. ¡Buen provecho!"],
+  }[o.estado] || [0, "Pedido cancelado."];
+  return { d: T[0], titulo: T[1], pasos };
+}
+/** Tarjeta de seguimiento: estado en 4 pasos, repartidor, local y dirección. */
+export function trackCard(o, db, { uid, role = "cliente" } = {}) {
+  if (o.estado === "cancelado") return "";
+  const { d, titulo, pasos } = trackInfo(o, db);
+  const store = o.tiendaId ? db.establishments[o.tiendaId] : null, cu = o.courierId ? db.users[o.courierId] : null;
+  const of = o.courierId ? o.offers[o.ofertaAceptadaId] : null;
+  const eta = of && d >= 1 && d < 3 ? `~${of.tiempo} min` : "";
+  const steps = pasos.map(([ic, n], i) => {
+    const st = i < d ? "done" : i === d ? "now" : "";
+    return `<li class="trk-s ${st}"><span class="trk-ring"><span class="trk-in" aria-hidden="true">${ic}</span></span><small>${esc(n)}</small>${st === "now" && eta && i === 1 ? `<em>${eta}</em>` : ""}</li>`;
+  }).join('<li class="trk-l" aria-hidden="true"></li>');
+  const ll = o.tienda?.pos ? posToLatLng(o.tienda.pos) : null;
+  return `<section class="card trk">
+    <span class="trk-code">${esc(o.codigo)}</span>
+    <h2 class="trk-title" role="status">${esc(titulo)}</h2>
+    <ol class="trk-steps" aria-label="Avance del pedido">${steps}</ol>
+    ${o.courierId && cu && !o.recojo ? `<div class="trk-row"><div class="person">${avatar(o.courierId, cu.nombre)}<div><b>${esc(cu.nombre.split(" ").slice(0, 2).join(" "))}</b><span>Tu repartidor</span></div></div>
+      ${api.chatOpen(o) ? contactButtons({ tel: o.estado !== "entregado" && cu.telefono, chat: true, nombre: cu.nombre.split(" ")[0] }) : ""}</div>` : ""}
+    ${o.tienda ? `<div class="trk-row">${store ? storeLogo(store) : ""}<div class="trk-store"><b>${esc(o.tienda.nombre)}</b><small>${esc(o.tienda.direccion || "")}</small></div>
+      ${o.items ? `<button class="btn small ghost-dark" type="button" data-act="verOrden">Ver orden</button>` : ""}</div>` : ""}
+    ${o.recojo ? `<div class="trk-row"><div class="trk-store"><b>Recojo en el local</b><small>Tú vas al local: no pagas envío ni esperas repartidor.</small></div>${ll ? `<a class="btn small teal" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${ll.lat},${ll.lng}">Cómo llegar</a>` : ""}</div>`
+      : `<div class="trk-addr"><small>Dirección de entrega</small><b>${esc(o.entrega.referencia || "El punto marcado en el mapa")}</b></div>`}
+  </section>`;
+}
+
+/** Cuánto cubre el saldo y cuánto falta por fuera. Solo aparece cuando se usa la billetera. */
+export function payBreakdown(o) {
+  const r = api.resumenPago(o);
+  if (o.precioTotal == null || (!r.saldo && !api.usaSaldo(o))) return "";
+  return `<dl class="kv sm pay-split"><div><dt>Total</dt><dd>${sol(r.total)}</dd></div><div><dt>Con saldo RAPIDIN</dt><dd>${sol(r.saldo)}</dd></div>
+    ${r.externo ? `<div><dt>Por ${esc(o.pago)}</dt><dd><b>${sol(r.externo)}</b>${r.cobrado ? `<small>Recibido: ${sol(r.cobrado)}</small>` : ""}</dd></div>` : ""}
+    <div><dt>Estado</dt><dd>${esc(api.RESUMEN_PAGO_LABEL[r.estado])}</dd></div></dl>`;
+}
+/** Devoluciones de dinero pagado por fuera de la billetera. label = texto del botón según quién mira. */
+export function refundList(o, { filter = () => true, label = "" } = {}) {
+  return (o.reembolsos || []).filter(filter).map(r => `<div class="banner ${r.estado === "devuelto" ? "ok" : "warn"}">
+    <b>${r.estado === "devuelto" ? "Devuelto" : r.estado === "por_verificar" ? "Devolución por verificar" : "Devolución pendiente"}:</b> ${sol(r.monto)} por ${esc(r.metodo)} · ${esc(o.codigo)}
+    ${r.estado !== "devuelto" && label ? `<button class="btn small" type="button" data-act="refund" data-id="${r.id}" data-order="${o.id}">${esc(label)}</button>` : ""}</div>`).join("");
 }
 
 /** Configuración del mapa de un pedido: recogida, entrega, repartidor y ruta. */
-export function orderMap(o, db, { showCourier = true, height = 300 } = {}) {
+export function orderMap(o, db, { showCourier = true, height = 250 } = {}) {
   const markers = [];
+  if (o.recojo) return `${mapBox({ markers: [{ pos: o.tienda.pos, type: "tienda", label: o.tienda.nombre }], route: null, plaza: db.config.puntoEstrategico.pos }, { height, key: `o-${o.id}`, label: `Mapa: ubicación de ${o.tienda.nombre}` })}`;
   const pick = o.tienda?.pos || o.recogida;
   if (pick) markers.push({ pos: pick, type: "tienda", label: o.tienda ? o.tienda.nombre : "Recogida" });
   markers.push({ pos: o.entrega.pos, type: "entrega", label: "Entrega" });
@@ -57,7 +125,8 @@ export function orderSummaryRows(o) {
     ${o.nota && !o.items ? `<div><dt>Indicaciones</dt><dd>${esc(o.nota)}</dd></div>` : ""}
     <div><dt>Referencia de entrega</dt><dd>${esc(o.entrega.referencia || "—")}</dd></div>
     <div><dt>Medio de pago</dt><dd>${payTag(o.pago)}</dd></div>
-    ${o.precioTotal != null ? `<div><dt>Precio total</dt><dd><b>${sol(o.precioTotal)}</b></dd></div>` : ""}
+    ${o.precioTotal != null ? `<div><dt>Precio total</dt><dd><b>${sol(o.precioTotal)}</b></dd></div>` : o.saldoUsar ? `<div><dt>Saldo a usar</dt><dd>Hasta ${sol(o.saldoUsar)}</dd></div>` : ""}
+    ${api.saldoAplicado(o) && o.pago !== "Saldo RAPIDIN" ? `<div><dt>Con saldo RAPIDIN</dt><dd>${sol(api.saldoAplicado(o))}</dd></div>` : ""}
     <div><dt>Creado</dt><dd>${fmtDate(o.creado)}</dd></div>
   </dl>`;
 }
@@ -121,7 +190,8 @@ export function chatShell(ctx, role) {
     })}<button class="x" type="button" data-act="chatClose" aria-label="Cerrar chat"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button></div>
     <div class="chat-body" id="chatBody">${ctx.live("chatmsgs", () => {
       const o = ctx.db.orders[ctx.state.id]; if (!o) return "";
-      const msgs = o.chat || [];
+      // Tras un reemplazo, el nuevo repartidor y el cliente empiezan un chat limpio.
+      const msgs = (o.chat || []).filter(m => m.t >= (o.chatDesde || 0));
       return `${msgs.length ? msgs.map((m, i) => `${i === 0 || new Date(m.t).toDateString() !== new Date(msgs[i - 1].t).toDateString() ? `<p class="chat-day">${new Date(m.t).toLocaleDateString("es-PE", { day: "numeric", month: "short" })}</p>` : ""}<div class="msg ${m.por === ctx.uid ? "me" : "them"}"><p>${esc(m.texto)}</p><time>${hhmm(m.t)}</time></div>`).join("")
         : `<div class="chat-empty">${IC_CHAT}<p>Coordina la entrega o el pago por aquí. Los mensajes quedan guardados en el pedido.</p></div>`}
         ${api.chatOpen(o) ? "" : `<p class="chat-closed">El chat se cerró al terminar el pedido.</p>`}`;
