@@ -42,16 +42,26 @@ const deliv = { pos: null, referencia: "", addrId: null, pago: "Efectivo", guard
 const saldoDe = ctx => api.saldoDisponible(ctx.db.wallets[ctx.uid] || { saldo: 0, retenido: 0 });
 /** Cuánto de la billetera pidió usar junto con otro medio de pago. */
 const saldoPedido = ctx => (!ctx.db.config.saldoClienteHabilitado || deliv.pago === "Saldo RAPIDIN" || deliv.usar === "no" ? 0 : deliv.usar === "todo" ? saldoDe(ctx) : num(deliv.usarMonto) || 0);
+const saldoTexto = ctx => {
+  const disp = saldoDe(ctx), v = deliv.usar === "parte" ? Math.min(Math.max(0, num(deliv.usarMonto) || 0), disp) : disp;
+  const resto = deliv.pago === "Efectivo" ? "efectivo" : deliv.pago;
+  return deliv.usar === "parte" && !v ? "Escribe cuánto quieres usar." : `Se descuentan ${deliv.usar === "parte" ? "" : "hasta "}${sol(v)} de tu saldo al aprobar la tarifa; el resto lo pagas por ${resto}.`;
+};
 function walletBlock(ctx) {
   const disp = saldoDe(ctx);
   if (!(disp > 0)) return "";
+  const on = deliv.usar !== "no", parte = deliv.usar === "parte";
   return `<div class="wallet-use" id="wUse" ${deliv.pago === "Saldo RAPIDIN" ? "hidden" : ""}>
-    <span class="lbl">Usar saldo de mi billetera <span class="opt">· tienes ${sol(disp)}</span></span>
-    <div class="pick-chips" role="radiogroup" aria-label="Usar saldo de mi billetera">${[["no", "No usar"], ["parte", "Una parte"], ["todo", "Todo mi saldo"]].map(([k, l]) => `<label class="pchip-r"><input type="radio" name="usar" value="${k}" data-change="usar" ${deliv.usar === k ? "checked" : ""}><span class="pchip">${l}</span></label>`).join("")}</div>
-    <input class="in sm" id="wMonto" data-input="usarMonto" inputmode="decimal" placeholder="Monto en S/" value="${esc(deliv.usarMonto)}" aria-label="Monto de saldo a usar" ${deliv.usar === "parte" ? "" : "hidden"}>
-    <small class="hint-s">El saldo se aplica cuando eliges la oferta; la diferencia la pagas con el medio que marcaste.</small>
+    <label class="wsw"><input type="checkbox" role="switch" data-change="usarSw" ${on ? "checked" : ""}><span class="wsw-track" aria-hidden="true"></span>
+      <span class="wsw-t"><b>Pagar con mi saldo</b><small>Tienes ${sol(disp)} disponibles</small></span></label>
+    <div class="wsw-more" id="wMore" ${on ? "" : "hidden"}>
+      <p class="hint-s" id="wTxt">${esc(saldoTexto(ctx))}</p>
+      <div class="wsw-amt" id="wAmt" ${parte ? "" : "hidden"}><span>S/</span><input class="in sm" id="wMonto" data-input="usarMonto" inputmode="decimal" placeholder="0.00" value="${esc(deliv.usarMonto)}" aria-label="Monto de saldo a usar"><button class="link" type="button" data-act="wtodo">Usar todo</button></div>
+      <button class="link" type="button" data-act="wparte" id="wLink" ${parte ? "hidden" : ""}>Usar solo una parte</button>
+    </div>
   </div>`;
 }
+const wRefresh = ctx => { const t = $("#wTxt"); if (t) t.textContent = saldoTexto(ctx); };
 function initDeliv(user) {
   if (deliv.pos || deliv._init) return;
   deliv._init = true;
@@ -151,6 +161,8 @@ const delivActions = {
     showMapBox(!d || draft.pickMode === "tienda"); currentPicker?.redraw(); if (!d && deliv.pos) currentPicker?.focus(deliv.pos, 16);
     setHint(); barRefresh?.(ctx);
   },
+  wparte(b, ctx) { deliv.usar = "parte"; $("#wAmt").hidden = false; b.hidden = true; const m = $("#wMonto"); m.value = deliv.usarMonto = ""; m.focus(); wRefresh(ctx); },
+  wtodo(b, ctx) { deliv.usar = "todo"; deliv.usarMonto = ""; $("#wAmt").hidden = true; $("#wLink").hidden = false; wRefresh(ctx); },
   dchip(b) {
     deliv.guardar = true; deliv.nombreDir = b.dataset.n;
     const n = $("#dName"), c = $("#dSave"); n.disabled = false; n.value = b.dataset.n; c.checked = true; $(".dn-chips").hidden = false;
@@ -169,10 +181,10 @@ const delivActions = {
 };
 const delivChanges = {
   dsave(el) { deliv.guardar = el.checked; const n = $("#dName"), c = $(".dn-chips"); n.disabled = !el.checked; if (c) c.hidden = !el.checked; if (el.checked) n.focus(); },
-  pago(el, ctx) { deliv.pago = el.value; const w = $("#wUse"); if (w) w.hidden = el.value === "Saldo RAPIDIN"; barRefresh?.(ctx); },
-  usar(el) { deliv.usar = el.value; const m = $("#wMonto"); m.hidden = el.value !== "parte"; if (!m.hidden) m.focus(); },
+  pago(el, ctx) { deliv.pago = el.value; const w = $("#wUse"); if (w) w.hidden = el.value === "Saldo RAPIDIN"; wRefresh(ctx); barRefresh?.(ctx); },
+  usarSw(el, ctx) { deliv.usar = el.checked ? "todo" : "no"; if (!el.checked) deliv.usarMonto = ""; $("#wMore").hidden = !el.checked; $("#wAmt").hidden = true; $("#wLink").hidden = false; wRefresh(ctx); },
 };
-const delivInputs = { dref(el) { deliv.referencia = el.value; }, dname(el) { deliv.nombreDir = el.value; }, usarMonto(el) { deliv.usarMonto = el.value; } };
+const delivInputs = { dref(el) { deliv.referencia = el.value; }, dname(el) { deliv.nombreDir = el.value; }, usarMonto(el, ctx) { deliv.usarMonto = el.value; wRefresh(ctx); } };
 let currentPicker = null, barRefresh = null;
 function validateDelivery(errEl) {
   if (!deliv.pos) { errEl.textContent = "Marca dónde recibes tu pedido."; showMapBox(true); $("#dlBox")?.scrollIntoView({ behavior: "smooth", block: "center" }); return false; }
