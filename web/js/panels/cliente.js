@@ -55,8 +55,9 @@ function walletBlock(ctx) {
 function initDeliv(user) {
   if (deliv.pos || deliv._init) return;
   deliv._init = true;
-  const d = (user.direcciones || [])[0];
+  const dirs = user.direcciones || [], d = dirs.find(x => x.principal) || dirs[0];
   if (d) Object.assign(deliv, { pos: d.pos, referencia: d.referencia, addrId: d.id });
+  else Object.assign(deliv, { guardar: true, nombreDir: "Casa" });
 }
 
 /* ---------- Bloques compartidos (compactos): entrega, pago y barra fija ---------- */
@@ -66,13 +67,14 @@ function deliveryBlock(ctx) {
   const dirs = ctx.user.direcciones || [], open = !deliv.addrId;
   return `<section class="qa-card">
     <div class="qa-h"><h3>Entregar en</h3><span class="hint-s" id="dHint"></span></div>
-    ${dirs.length ? `<div class="pill-scroll" role="group" aria-label="Direcciones guardadas">${dirs.map(d => `<button type="button" class="addr-pill" data-act="addr" data-id="${d.id}" aria-pressed="${deliv.addrId === d.id}">${PIN}<span><b>${esc(d.nombre)}</b><small>${esc(d.referencia || "Sin referencia")}</small></span></button>`).join("")}
-      <button type="button" class="addr-pill add" data-act="addr" data-id="" aria-pressed="${open}"><span class="plus">+</span><span><b>Otra ubicación</b><small>Marcar en el mapa</small></span></button></div>` : ""}
+    ${dirs.length ? `<div class="addr-list" role="group" aria-label="Mis direcciones guardadas">${dirs.map(d => `<button type="button" class="addr-card" data-act="addr" data-id="${d.id}" aria-pressed="${deliv.addrId === d.id}"><span class="ac-ic">${PIN}</span><span class="ac-t"><b>${esc(d.nombre)}${d.principal ? "<em>Principal</em>" : ""}</b><small>${esc(d.referencia || "Sin referencia")}</small></span><span class="ac-ck" aria-hidden="true"></span></button>`).join("")}
+      <button type="button" class="addr-card add" data-act="addr" data-id="" aria-pressed="${open}"><span class="ac-ic plus">+</span><span class="ac-t"><b>Otra ubicación</b><small>Marcar en el mapa</small></span><span class="ac-ck" aria-hidden="true"></span></button></div>` : ""}
     <div id="dlBox" class="dl-box" ${open ? "" : "hidden"}>
       <div class="dl-tools"><button type="button" class="loc-chip" data-act="gps">${PIN} Usar mi ubicación</button><span class="hint-s">o toca el mapa</span></div>
       <div class="map" id="dMap" style="height:230px" role="img" aria-label="Mapa de Camaná: toca para marcar el punto de entrega"></div>
-      <div id="saveBox" class="save-row"><label class="check"><input type="checkbox" id="dSave" data-change="dsave" ${deliv.guardar ? "checked" : ""}> <span>Guardar como</span></label>
-        <input class="in sm" id="dName" value="${esc(deliv.nombreDir)}" data-input="dname" placeholder="Casa, Trabajo…" ${deliv.guardar ? "" : "disabled"} aria-label="Nombre de la dirección"></div>
+      ${dirs.length >= 8 ? `<p class="hint-s">Ya tienes 8 direcciones guardadas. Elimina una en Mi perfil para guardar otra.</p>` : `<div id="saveBox" class="save-row"><label class="check"><input type="checkbox" id="dSave" data-change="dsave" ${deliv.guardar ? "checked" : ""}> <span>Guardar esta ubicación para próximos pedidos</span></label>
+        <div class="dn-chips" ${deliv.guardar ? "" : "hidden"}>${["Casa", "Trabajo", "Otro"].map(n => `<button type="button" class="pchip" data-act="dchip" data-n="${n}" aria-pressed="${deliv.nombreDir === n}">${n}</button>`).join("")}</div>
+        <input class="in sm" id="dName" value="${esc(deliv.nombreDir)}" data-input="dname" placeholder="Nombre: Casa, Trabajo, Casa de mamá…" maxlength="30" ${deliv.guardar ? "" : "disabled"} aria-label="Nombre de la dirección"></div>`}
     </div>
     <input class="in sm qa-ref" id="dRef" value="${esc(deliv.referencia)}" data-input="dref" placeholder="Referencia: casa verde, 2.º piso, frente al parque" aria-label="Referencia de la dirección">
   </section>`;
@@ -149,6 +151,11 @@ const delivActions = {
     showMapBox(!d || draft.pickMode === "tienda"); currentPicker?.redraw(); if (!d && deliv.pos) currentPicker?.focus(deliv.pos, 16);
     setHint(); barRefresh?.(ctx);
   },
+  dchip(b) {
+    deliv.guardar = true; deliv.nombreDir = b.dataset.n;
+    const n = $("#dName"), c = $("#dSave"); n.disabled = false; n.value = b.dataset.n; c.checked = true; $(".dn-chips").hidden = false;
+    $$(".dn-chips .pchip").forEach(x => x.setAttribute("aria-pressed", String(x === b)));
+  },
   gps(b, ctx) {
     if (!navigator.geolocation) return toast("Este navegador no permite usar tu ubicación.", "bad");
     b.disabled = true;
@@ -161,7 +168,7 @@ const delivActions = {
   },
 };
 const delivChanges = {
-  dsave(el) { deliv.guardar = el.checked; const n = $("#dName"); n.disabled = !el.checked; if (el.checked) n.focus(); },
+  dsave(el) { deliv.guardar = el.checked; const n = $("#dName"), c = $(".dn-chips"); n.disabled = !el.checked; if (c) c.hidden = !el.checked; if (el.checked) n.focus(); },
   pago(el, ctx) { deliv.pago = el.value; const w = $("#wUse"); if (w) w.hidden = el.value === "Saldo RAPIDIN"; barRefresh?.(ctx); },
   usar(el) { deliv.usar = el.value; const m = $("#wMonto"); m.hidden = el.value !== "parte"; if (!m.hidden) m.focus(); },
 };
@@ -1049,6 +1056,38 @@ export default {
 };
 
 /* ---------- Perfil del cliente con direcciones guardadas ---------- */
+function addressModal(ctx, id) {
+  const dirs = ctx.db.users[ctx.uid].direcciones || [], cur = id ? dirs.find(d => d.id === id) : null;
+  let pos = cur?.pos || null, picker = null;
+  modal(cur ? "Editar dirección" : "Nueva dirección", `<form data-mform="ad" novalidate>
+    <div class="f"><label for="adN">Nombre</label><input class="in" id="adN" name="n" maxlength="30" value="${esc(cur?.nombre || "")}" placeholder="Casa, Trabajo, Casa de mamá…">
+      <div class="dn-chips" style="margin-top:8px">${["Casa", "Trabajo", "Otro"].map(n => `<button type="button" class="pchip" data-chip="${n}">${n}</button>`).join("")}</div></div>
+    ${cur ? "" : `<div class="f"><label>Ubicación</label><div class="map" id="adMap" style="height:230px" role="img" aria-label="Mapa de Camaná: toca para marcar la dirección"></div><p class="hint-s" id="adH">Toca el mapa para marcar el punto.</p></div>`}
+    <div class="f"><label for="adR">Referencia</label><input class="in" id="adR" name="r" maxlength="120" value="${esc(cur?.referencia || "")}" placeholder="Casa verde, 2.º piso, frente al parque"></div>
+    <label class="check"><input type="checkbox" name="p" ${cur?.principal || !dirs.length ? "checked" : ""}> <span>Usarla como principal (se propone primero al pedir)</span></label>
+    <p class="err" id="adE" role="alert"></p>
+    <div class="m-actions"><button class="btn ghost-dark" type="button" data-mclose>Cancelar</button><button class="btn teal" type="submit">${cur ? "Guardar cambios" : "Guardar dirección"}</button></div></form>`, {
+    mount(body) {
+      body.querySelectorAll("[data-chip]").forEach(x => x.addEventListener("click", () => { body.querySelector("#adN").value = x.dataset.chip; }));
+      const el = body.querySelector("#adMap"); if (!el) return;
+      requestAnimationFrame(() => {
+        picker = createPicker(el, () => ({ markers: pos ? [{ pos, type: "entrega", label: "Aquí" }] : [], plaza: ctx.db.config.puntoEstrategico.pos }), (p, eng) => {
+          if (!p || (eng === "canvas" && p.x < MAP.mar + 0.03)) { toast(p ? "Ese punto cae en el mar. Toca una calle de Camaná." : "Ese punto está fuera de la zona de cobertura de Camaná.", "bad"); return; }
+          pos = p; picker.redraw(); body.querySelector("#adH").textContent = "Ubicación marcada. Puedes tocar otro punto para moverla.";
+        });
+      });
+    },
+    ad: f => {
+      const err = $("#adE"); err.textContent = "";
+      if (f.n.value.trim().length < 2) { err.textContent = "Escribe un nombre, por ejemplo «Casa»."; return; }
+      if (!pos) { err.textContent = "Marca la ubicación en el mapa."; return; }
+      const principal = f.p.checked;
+      const okr = cur ? run(() => api.updateAddress(ctx.uid, cur.id, { nombre: f.n.value, referencia: f.r.value, principal }), "Dirección actualizada.")
+        : run(() => api.saveAddress(ctx.uid, { nombre: f.n.value, pos, referencia: f.r.value, principal }), "Dirección guardada.");
+      if (okr) closeModal();
+    },
+  });
+}
 function clientePerfil() {
   const base = perfilView(`<a class="btn ghost-dark" href="#repartidor-postulacion">Quiero ser repartidor</a>`);
   return {
@@ -1057,10 +1096,16 @@ function clientePerfil() {
       return `<div class="grid-2">${base.render(ctx)}
         <section class="card">${ctx.live("dirs", () => {
           const dirs = ctx.db.users[ctx.uid].direcciones || [];
-          return `<h2 class="card-t">Mis direcciones</h2>${dirs.length ? `<ul class="rows">${dirs.map(d => `<li><div><b>${esc(d.nombre)}</b><small>${esc(d.referencia || "Sin referencia")}</small></div><button class="link danger-t" type="button" data-act="deldir" data-id="${d.id}">Eliminar</button></li>`).join("")}</ul>` : `<p class="muted">Aún no guardas direcciones.</p>`}
-            <p class="hint-s" style="margin-top:12px">Al hacer un pedido puedes marcar «Guardar esta dirección» para usarla con un toque la próxima vez.</p>`;
+          return `<div class="card-head"><h2 class="card-t">Mis direcciones</h2>${dirs.length < 8 ? `<button class="btn small" type="button" data-act="adddir">+ Agregar</button>` : ""}</div>
+            ${dirs.length ? `<ul class="addr-manage">${dirs.map(d => `<li><span class="ac-ic">${PIN}</span><div class="ac-t"><b>${esc(d.nombre)}${d.principal ? "<em>Principal</em>" : ""}</b><small>${esc(d.referencia || "Sin referencia")}</small></div>
+              <div class="am-btns">${d.principal ? "" : `<button class="link" type="button" data-act="defdir" data-id="${d.id}">Principal</button>`}<button class="link" type="button" data-act="editdir" data-id="${d.id}">Editar</button><button class="link danger-t" type="button" data-act="deldir" data-id="${d.id}">Eliminar</button></div></li>`).join("")}</ul>` : `<p class="muted">Aún no guardas direcciones. Agrega tu casa o trabajo y al pedir se propondrá la principal; siempre puedes elegir otra.</p>`}
+            <p class="hint-s" style="margin-top:12px">Hasta 8 direcciones. En cada pedido eliges a cuál entregarlo.</p>`;
         })}</section></div>`;
     },
-    actions: { ...base.actions, deldir(b, ctx) { run(() => api.deleteAddress(ctx.uid, b.dataset.id), "Dirección eliminada."); if (deliv.addrId === b.dataset.id) Object.assign(deliv, { addrId: null }); } },
+    actions: { ...base.actions,
+      adddir(b, ctx) { addressModal(ctx, null); },
+      editdir(b, ctx) { addressModal(ctx, b.dataset.id); },
+      defdir(b, ctx) { run(() => api.setDefaultAddress(ctx.uid, b.dataset.id), "Dirección principal actualizada."); },
+      deldir(b, ctx) { confirmModal("Eliminar dirección", "Ya no aparecerá al hacer pedidos.", "Eliminar", () => { run(() => api.deleteAddress(ctx.uid, b.dataset.id), "Dirección eliminada."); if (deliv.addrId === b.dataset.id) Object.assign(deliv, { addrId: null, _init: false }); }); } },
   };
 }

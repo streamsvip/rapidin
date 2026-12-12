@@ -497,90 +497,40 @@ function myProduct(db, actor, id) { const e = myStore(db, actor), p = db.product
 export function toggleMyProduct(actor, id) { tx(db => { const p = myProduct(db, actor, id); p.disponible = !p.disponible; }); }
 export function deleteMyProduct(actor, id) { tx(db => { myProduct(db, actor, id); delete db.products[id]; }); }
 
-/* Direcciones frecuentes del cliente */
-export function saveAddress(actor, { nombre, pos, referencia }) {
+/* Direcciones frecuentes del cliente (una es la principal y se propone al pedir) */
+export function saveAddress(actor, { nombre, pos, referencia, principal = false }) {
   return tx(db => {
     const u = activeUser(db, actor);
     ok(nombre && nombre.trim().length >= 2, "Ponle un nombre a la dirección, por ejemplo «Casa».");
     ok(pos, "Marca la dirección en el mapa.");
     u.direcciones ||= [];
     ok(u.direcciones.length < 8, "Puedes guardar hasta 8 direcciones.");
-    const id = uid("d");
-    u.direcciones.push({ id, nombre: nombre.trim().slice(0, 30), pos, referencia: (referencia || "").trim() });
+    const id = uid("d"), primera = !u.direcciones.length || principal;
+    if (primera) u.direcciones.forEach(d => { d.principal = false; });
+    u.direcciones.push({ id, nombre: nombre.trim().slice(0, 30), pos, referencia: (referencia || "").trim().slice(0, 120), principal: primera });
     return id;
   });
 }
+export function updateAddress(actor, id, { nombre, referencia, principal }) {
+  tx(db => {
+    const u = activeUser(db, actor), d = (u.direcciones || []).find(x => x.id === id);
+    ok(d, "Esa dirección ya no existe.");
+    ok(nombre && nombre.trim().length >= 2, "Ponle un nombre a la dirección, por ejemplo «Casa».");
+    d.nombre = nombre.trim().slice(0, 30); d.referencia = (referencia || "").trim().slice(0, 120);
+    if (principal) u.direcciones.forEach(x => { x.principal = x.id === id; });
+  });
+}
+export function setDefaultAddress(actor, id) {
+  tx(db => {
+    const u = activeUser(db, actor);
+    ok((u.direcciones || []).some(x => x.id === id), "Esa dirección ya no existe.");
+    u.direcciones.forEach(x => { x.principal = x.id === id; });
+  });
+}
 export function deleteAddress(actor, id) {
-  tx(db => { const u = activeUser(db, actor); u.direcciones = (u.direcciones || []).filter(d => d.id !== id); });
-}
-
-export function acceptOffer(actor, orderId, offerId, { saldo } = {}) {
-  // Se leen en la misma transacción los otros pedidos del cliente que usan saldo, para no gastarlo dos veces.
-  const otros = Object.values(load().orders).filter(o => o.clienteId === actor && o.id !== orderId && usaSaldo(o) && !["entregado", "cancelado"].includes(o.estado)).map(o => o.id);
-  return txOrder(orderId, db => {
-    activeUser(db, actor);
-    const o = order(db, orderId);
-    ok(o.clienteId === actor, "Este pedido no es tuyo.");
-    ok(OPEN_STATES.includes(o.estado), "Este pedido ya no está disponible para aceptar ofertas.");
-    const of = o.offers[offerId];
-    ok(of && of.estado === "activa", "Esta oferta ya no está disponible.");
-    ok(of.vence > now(), "Esta oferta venció. Elige otra.");
-    ok(db.users[of.courierId]?.estado === "activo", "Este repartidor no está disponible.");
-    let usar = o.pago === "Saldo RAPIDIN" ? of.total : saldo ?? o.saldoUsar ?? 0;
-    ok(Number.isFinite(usar) && usar >= 0, "Revisa cuánto quieres usar de tu saldo.");
-    usar = r2(Math.min(usar, of.total));
-    if (usar > 0) {
-      ok(db.config.saldoClienteHabilitado, "El pago con saldo no está habilitado.");
-      ok(!o.gestionado, "El envío de este pedido se paga en efectivo, Yape, Plin o Lemon.");
-    }
-    o.precioTotal = of.total;
-    holdSaldo(db, o, usar);
-    if (o.pago !== "Saldo RAPIDIN" && (usar || o.saldoUsar)) o.saldoUsar = usar;
-    if (!porCobrar(o)) o.estadoPago = "retenido";
-    of.estado = "aceptada";
-    Object.values(o.offers).forEach(x => {
-      if (x.id !== of.id && x.estado === "activa") {
-        x.estado = "rechazada"; releaseOffer(db, o, x, "no elegida");
-        notify(db, x.courierId, `El cliente eligió otra oferta en ${o.codigo}.`, o.id, `rej:${x.id}`);
-      }
-    });
-    o.comision = of.comision;
-    assignCourier(db, o, of, actor);
-    // El repartidor elegido recién ahora puede ver el celular del cliente.
-    shareContact(db, o);
-    notify(db, of.courierId, `¡Te eligieron! Pedido ${o.codigo} asignado.`, o.id, `acc:${of.id}`);
-    notify(db, actor, `${first(db, of.courierId)} es tu repartidor para ${o.codigo}.`, o.id, `asg:${of.id}`);
-    notifyStore(db, o, `${name(db, of.courierId)} recogerá ${o.codigo}. Envío aprobado por el cliente: S/ ${of.tarifa.toFixed(2)}.`, `s-asg:${of.id}`);
-  }, otros);
-}
-function shareContact(db, o) {
-  const c = db.users[o.clienteId];
-  if (c?.telefono) o.contactoCliente = { telefono: c.telefono, whatsapp: c.whatsapp || c.telefono };
-}
-function assignCourier(db, o, of, por) {
-  const c = db.couriers[of.courierId];
-  o.courierId = of.courierId; o.ofertaAceptadaId = of.id;
-  o.recogida = o.recogida || o.tienda?.pos || nearestShop(db, o.entrega.pos);
-  o.tracking = { pos: { ...(c?.pos || o.recogida) }, t: now() };
-  o.asignaciones = [...(o.asignaciones || []), { courierId: of.courierId, tarifa: of.tarifa, total: o.precioTotal, desde: now(), hasta: null, motivo: null }];
-  event(db, o, "oferta_aceptada", por);
-  event(db, o, "repartidor_asignado", "sistema");
-  o.estado = "repartidor_asignado";
-  if (o.retencion && db.config.pagoSaldoLiberacion === "al_aceptar") settleSaldo(db, o);
-}
-/** El cliente rechaza una tarifa: se libera la comisión y el pedido sigue buscando. No se cobra nada. */
-export function rejectOffer(actor, orderId, offerId) {
-  return txOrder(orderId, db => {
-    activeUser(db, actor);
-    const o = order(db, orderId);
-    ok(o.clienteId === actor, "Este pedido no es tuyo.");
-    ok(OPEN_STATES.includes(o.estado), "Este pedido ya no está recibiendo ofertas.");
-    const of = o.offers[offerId];
-    ok(of && of.estado === "activa", "Esta oferta ya no está disponible.");
-    of.estado = "rechazada"; releaseOffer(db, o, of, "rechazada por el cliente");
-    if (!Object.values(o.offers).some(x => x.estado === "activa")) { o.estado = "buscando_repartidor"; event(db, o, "buscando_repartidor", actor, "El cliente rechazó la tarifa"); }
-    notify(db, of.courierId, `El cliente no aceptó tu tarifa en ${o.codigo}. Puedes enviar otra.`, o.id, `rej:${of.id}`);
-    notifyStore(db, o, `El cliente rechazó una tarifa de ${o.codigo}. Seguimos buscando repartidor.`, `s-rej:${of.id}`);
+  tx(db => {
+    const u = activeUser(db, actor); u.direcciones = (u.direcciones || []).filter(d => d.id !== id);
+    if (u.direcciones.length && !u.direcciones.some(d => d.principal)) u.direcciones[0].principal = true;
   });
 }
 
